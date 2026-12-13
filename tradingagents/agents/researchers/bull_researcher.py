@@ -16,10 +16,10 @@ def create_bull_researcher(llm):
         current_response = opponent_argument_or_opening(
             investment_debate_state.get("current_response", ""), "bear analyst"
         )
-        market_research_report = report_or_absent(state["market_report"], "market")
-        sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
-        news_report = report_or_absent(state["news_report"], "news")
-        fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
+        market_research_report = report_or_absent(state.get("market_report", ""), "market")
+        sentiment_report = report_or_absent(state.get("sentiment_report", ""), "sentiment")
+        news_report = report_or_absent(state.get("news_report", ""), "news")
+        fundamentals_report = report_or_absent(state.get("fundamentals_report", ""), "fundamentals")
         instrument_context = get_instrument_context_from_state(state)
         asset_type = state.get("asset_type", "stock")
         target_label = "stock" if asset_type == "stock" else "asset"
@@ -36,18 +36,18 @@ Key points to focus on:
 - Competitive Advantages: Emphasize factors like unique products, strong branding, or dominant market positioning.
 - Positive Indicators: Use financial health, industry trends, and recent positive news as evidence.
 - Bear Counterpoints: Critically analyze the bear argument with specific data and sound reasoning, addressing concerns thoroughly and showing why the bull perspective holds stronger merit.
-- Engagement: Present your argument in a conversational style, engaging directly with the bear analyst's points and debating effectively rather than just listing data.
+- Evidence and Rebuttal: Back every claim and rebuttal with a fact-sheet id (e.g. [F12]) or a dated number/event from a named analyst report (e.g. 'News Report, 2026-12-12'). Rebut the bear analyst's specific claims directly with counter-evidence rather than generic prose.
 
 Resources available:
 {instrument_context}
 Market research report: {market_research_report}
 Social media sentiment report: {sentiment_report}
-Latest world affairs news: {news_report}
+Company and macro news report: {news_report}
 {fundamentals_label}: {fundamentals_report}
 {fact_sheet_block(state)}
 Conversation history of the debate: {history}
 Last bear argument: {current_response}
-Use this information to deliver a compelling bull argument, refute the bear's concerns, and engage in a dynamic debate that demonstrates the strengths of the bull position.
+Use this information to deliver a rigorous, evidence-backed bull argument that cites specific figures, dates, and sources while directly refuting the bear's concerns.
 """ + get_language_instruction()
 
         response = llm.invoke(prompt)

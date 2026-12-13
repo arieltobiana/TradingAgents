@@ -6,6 +6,7 @@ forbids any fetch. Report text is rendered as CommonMark with raw HTML and image
 off, so nothing a model wrote can inject markup or load a remote asset.
 """
 
+import re
 from datetime import datetime
 from html import escape
 from importlib.resources import files
@@ -95,6 +96,7 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .to-top { position: fixed; right: 1rem; bottom: calc(1rem + env(safe-area-inset-bottom));
   padding: 0.25rem 0.6rem; border: 1px solid var(--edge); border-radius: 4px; background: var(--paper);
   color: var(--muted); font: 0.8rem/1.4 var(--sans); text-decoration: none; }
+tr:target { background: rgba(255, 215, 100, 0.28); scroll-margin-top: 2rem; }
 
 @media (min-width: 60rem) {
   .contents { position: fixed; left: 1rem; top: 50%; transform: translateY(-50%); z-index: 1;
@@ -179,7 +181,7 @@ tbody tr:last-child td { border-bottom: 0; }
   main section:first-child h2 { break-before: auto; }
   main h3, main h4 { break-after: avoid; }
   a { color: inherit; text-decoration: none; }
-  table { break-inside: avoid; }
+  tr { break-inside: avoid; }
 }
 """
 
@@ -193,7 +195,15 @@ def _markdown() -> MarkdownIt:
 
 def _render_agent_text(md: MarkdownIt, text: str) -> str:
     """An agent's text, its own headings placed below the agent's heading (h3)."""
-    tokens = md.parse(text)
+    # Debate transcripts prepend "<Role> Analyst: " before a turn; when the model
+    # starts its turn with a markdown heading ("# Bull Case"), put the heading on
+    # its own paragraph so CommonMark renders a real heading instead of literal "#".
+    normalized = re.sub(
+        r"(?m)^((?:Bull|Bear|Aggressive|Conservative|Neutral)\s+Analyst:)[ \t]+(#{1,6}\s)",
+        r"\1\n\n\2",
+        text,
+    )
+    tokens = md.parse(normalized)
     for token in tokens:
         if token.type in ("heading_open", "heading_close"):
             token.tag = f"h{min(int(token.tag[1]) + 3, 6)}"
@@ -245,12 +255,63 @@ def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, st
     return details
 
 
+_FACT_ROW_RE = re.compile(r"<tr>\s*<td>(F\d+)</td>")
+_FACT_REF_RE = re.compile(r"\[([^\[\]\n]*?\bF\d+\b[^\[\]\n]*?)\]")
+
+
+def _add_fact_row_anchors(html: str) -> str:
+    """Stamp ``id="F#"`` onto Fact Sheet table rows so ``[F#]`` links jump straight to them."""
+    return _FACT_ROW_RE.sub(lambda m: f'<tr id="{m.group(1)}"><td>{m.group(1)}</td>', html)
+
+
+def _link_fact_refs(html: str, valid_ids: set[str]) -> str:
+    """Turn bracketed ``[F12, F13]`` (and annotated ``[F27 territory]``) tokens into static ``#F#`` links."""
+    if not valid_ids:
+        return html
+
+    def _replace_group(m: re.Match) -> str:
+        inner = m.group(1)
+        if "<" in inner or ">" in inner:
+            return m.group(0)
+        linked = re.sub(
+            r"\bF(\d+)\b",
+            lambda fm: f'<a href="#F{fm.group(1)}">F{fm.group(1)}</a>' if f"F{fm.group(1)}" in valid_ids else fm.group(0),
+            inner,
+        )
+        return f"[{linked}]"
+
+    linked = _FACT_REF_RE.sub(_replace_group, html)
+    # Link parenthesized references like "(F21)" or "(1.0x ATR, F24)" when valid.
+    def _replace_paren(m: re.Match) -> str:
+        inner = m.group(1)
+        if "<" in inner or ">" in inner:
+            return m.group(0)
+        sub = re.sub(
+            r"\bF(\d+)\b",
+            lambda fm: f'<a href="#F{fm.group(1)}">F{fm.group(1)}</a>' if f"F{fm.group(1)}" in valid_ids else fm.group(0),
+            inner,
+        )
+        return f"({sub})"
+
+    linked = re.sub(r"\(([^()\n]*?\bF\d+\b[^()\n]*?)\)", _replace_paren, linked)
+    # Link clear bare references/ranges like "per F27" or "per F27-F29".
+    def _replace_per(m: re.Match) -> str:
+        return re.sub(
+            r"\bF(\d+)\b",
+            lambda fm: f'<a href="#F{fm.group(1)}">F{fm.group(1)}</a>' if f"F{fm.group(1)}" in valid_ids else fm.group(0),
+            m.group(0),
+        )
+
+    return re.sub(r"\bper\s+F\d+(?:\s*(?:-|\u2013|,|/|and)\s*F\d+)*\b", _replace_per, linked)
+
+
 def render_report(ticker: str, final_state: dict, settings: dict | None, parts) -> str:
     """The report page: title and rating, what produced the run, contents, sections."""
     md = _markdown()
     rating = run_rating(final_state) if final_state.get("final_trade_decision") else ""
     tone = _TONE.get(rating, "review")
     date = final_state.get("trade_date", "")
+    valid_fact_ids = {str(f.get("id")) for f in (final_state.get("fact_sheet") or {}).get("facts") or [] if f.get("id")}
 
     title = f'<span class="ticker">{escape(ticker)}</span>'
     if rating:
@@ -262,17 +323,31 @@ def render_report(ticker: str, final_state: dict, settings: dict | None, parts) 
     )
 
     contents, body = [], []
-    for n, (heading, _folder, written) in enumerate(parts, 1):
-        agents = "".join(
-            f'<li><a href="#s{n}-{m}"><span class="bar"></span> <span class="label">{escape(agent)}</span></a></li>'
-            for m, (agent, _f, _t) in enumerate(written, 1)
-        )
+    for n, (heading, folder, written) in enumerate(parts, 1):
         numeral, _, name = heading.partition(". ")
-        contents.append(f'<li><a href="#s{n}"><span class="num">{escape(numeral)}</span> '
-                        f'<span class="label">{escape(name)}</span></a><ul>{agents}</ul></li>')
+        single_same_name = len(written) == 1 and written[0][0].strip().lower() == name.strip().lower()
+        if single_same_name:
+            contents.append(f'<li><a href="#s{n}"><span class="num">{escape(numeral)}</span> '
+                            f'<span class="label">{escape(name)}</span></a></li>')
+        else:
+            agents = "".join(
+                f'<li><a href="#s{n}-{m}"><span class="bar"></span> <span class="label">{escape(agent)}</span></a></li>'
+                for m, (agent, _f, _t) in enumerate(written, 1)
+            )
+            contents.append(f'<li><a href="#s{n}"><span class="num">{escape(numeral)}</span> '
+                            f'<span class="label">{escape(name)}</span></a><ul>{agents}</ul></li>')
         body.append(f'<section id="s{n}"><h2>{escape(heading)}</h2>')
         for m, (agent, _filename, text) in enumerate(written, 1):
-            body.append(f'<h3 id="s{n}-{m}">{escape(agent)}</h3>\n{_render_agent_text(md, text)}')
+            if folder == "6_facts":
+                # Drop redundant ALL-CAPS intro line when rendered under Section VI.
+                cleaned = re.sub(r"^FACT SHEET[^\n]*\n+", "", text)
+                rendered = _add_fact_row_anchors(_render_agent_text(md, cleaned))
+            else:
+                rendered = _link_fact_refs(_render_agent_text(md, text), valid_fact_ids)
+            if single_same_name:
+                body.append(rendered)
+            else:
+                body.append(f'<h3 id="s{n}-{m}">{escape(agent)}</h3>\n{rendered}')
         body.append("</section>")
 
     page_title = " ".join(x for x in (ticker, date, rating) if x)

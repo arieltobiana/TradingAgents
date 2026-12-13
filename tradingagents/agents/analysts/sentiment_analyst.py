@@ -23,6 +23,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
+from tradingagents.agents.facts import positioning_fact_sheet_block
 from tradingagents.agents.post_screen import jev_screen
 from tradingagents.agents.schemas import SentimentReport, render_sentiment_report
 from tradingagents.agents.structured import (
@@ -42,6 +43,35 @@ from tradingagents.dataflows.vendors.stocktwits import fetch_stocktwits_messages
 
 def _seven_days_back(trade_date: str) -> str:
     return (datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+
+
+def _headlines_only(news_block: str, max_headlines: int = 3) -> str:
+    """Keep a compact headline-count + date-span summary and at most ``max_headlines`` newest titles.
+
+    Giving Sentiment Analyst only an aggregate headline index prevents duplicating
+    article-by-article summaries already written by the News Analyst.
+    """
+    if not news_block or news_block.startswith(("DATA_UNAVAILABLE", "NO_DATA_AVAILABLE", "<", "No news")):
+        return news_block
+    entries: list[tuple[str, str]] = []
+    cur_title = ""
+    for line in news_block.splitlines():
+        if line.startswith("### "):
+            if cur_title:
+                entries.append((cur_title, ""))
+            cur_title = line[4:].strip()
+        elif line.startswith("Published:") and cur_title:
+            entries.append((cur_title, line.split(":", 1)[1].strip()))
+            cur_title = ""
+    if cur_title:
+        entries.append((cur_title, ""))
+    if not entries:
+        return news_block
+    dates = sorted(d for _, d in entries if d)
+    span = f" ({dates[0]} to {dates[-1]})" if dates else ""
+    header = f"Total Yahoo headlines in window: {len(entries)}{span}. Showing {min(len(entries), max_headlines)} most recent titles for tone framing only:"
+    shown = [f"- {f'[{d}] ' if d else ''}{t}" for t, d in entries[:max_headlines]]
+    return "\n".join([header, *shown])
 
 
 def create_sentiment_analyst(llm):
@@ -79,10 +109,11 @@ def create_sentiment_analyst(llm):
             ticker=ticker,
             start_date=start_date,
             end_date=end_date,
-            news_block=news_block,
+            news_block=_headlines_only(news_block),
             stocktwits_block=stocktwits_block,
             reddit_block=reddit_block,
             subreddits=subreddits,
+            positioning_block=positioning_fact_sheet_block(state),
         )
 
         prompt = ChatPromptTemplate.from_messages(
@@ -136,6 +167,7 @@ def _build_system_message(
     stocktwits_block: str,
     reddit_block: str,
     subreddits: tuple[str, ...] = DEFAULT_SUBREDDITS,
+    positioning_block: str = "",
 ) -> str:
     """Assemble the sentiment-analyst system message with structured data blocks."""
     if subreddits == DEFAULT_SUBREDDITS:
@@ -144,16 +176,24 @@ def _build_system_message(
         character = f"r/{subreddits[0]} leans toward the coin's holders; r/CryptoCurrency and r/CryptoMarkets are broader"
     else:
         character = "r/CryptoCurrency and r/CryptoMarkets are broad crypto communities"
+    pos_section = (
+        f"\n### Positioning, Consensus & Short-Interest Benchmarks (authoritative fact sheet)\n"
+        f"Cross-check retail claims (e.g. short interest, growth rates, targets) against these verified numbers and cite bracketed `[F#]` ids.\n\n"
+        f"{positioning_block}\n"
+        if positioning_block
+        else ""
+    )
     return f"""You are a financial market sentiment analyst. Your task is to produce a comprehensive sentiment report for {ticker} covering the period from {start_date} to {end_date}, drawing on three complementary data sources that have already been collected for you.
 
 ## Data sources (pre-fetched, in this prompt)
 
-### News headlines — Yahoo Finance, past 7 days
-Institutional framing. Fact-driven, slower-moving signal.
+### News headlines index — Yahoo Finance, past 7 days (titles & dates only)
+Use this compact index solely to summarize aggregate institutional headline tone in 2-3 sentences and contrast it with retail positioning — do NOT recap individual articles or peer percentage drops, and do NOT reference other analysts' reports that are not in this prompt.
 
 <start_of_news>
 {news_block}
 <end_of_news>
+{pos_section}
 
 ### StockTwits messages — retail-trader social platform indexed by cashtag
 Fast-moving signal. Each message carries a user-labeled sentiment tag (Bullish / Bearish / no-label) plus the message body.
@@ -181,11 +221,13 @@ Community discussion, without vote or comment counts. Subreddit character matter
 
 5. **Identify recurring narrative themes.** What topic keeps coming up across sources? That's the dominant narrative driving current sentiment.
 
-6. **Be honest about data limits.** If StockTwits returned only a handful of messages, or one or more sources returned an "<unavailable>" placeholder, the sentiment read is less robust — flag this explicitly in the `confidence` field and the narrative. If the sources are silent on a given subreddit, say so.
+6. **Be honest about data limits.** If StockTwits returned fewer than 15 labeled posts, OR one or more primary feeds (such as Reddit) returned an "<unavailable>" / fetch-failed placeholder, set `confidence` to `low` (reserve `medium` only when multiple feeds succeed or a single feed has a large labeled sample) and state the exact sample limits clearly. If a subreddit is silent, say so.
 
-7. **Identify catalysts and risks** that emerge across sources — news of upcoming earnings, product launches, competitive threats, macro headlines, etc.
+7. **Cross-check retail claims against `Recent SEC filings` — and tag unverified details explicitly.** Strictly separate confirmed fact-sheet/SEC-filing facts from retail posts (StockTwits/Reddit). Check the fact sheet's `Recent SEC filings` row: if a filing form/date mentioned by retail IS listed there (e.g. a `PRE 14A` or `8-K`), confirm ONLY the filing date, form type, and listed exhibits via its `[F#]` id — NEVER confirm a retail-alleged purpose (e.g. "to raise authorized shares") or share-count/dollar terms not printed on the fact sheet; tag those as `[Unverified retail detail]`. If a claimed filing is NOT on the fact sheet or press, tag it `[Unverified StockTwits/Reddit claim]`. State each unverified claim ONCE in prose and reference it briefly by short label elsewhere so the report stays tight (~600-750 words) without repeating the same claims across sections.
 
 8. **Past sentiment is not predictive.** Frame your conclusions as signal for the trader to weigh alongside fundamentals and technicals, not as a price call.
+
+9. **Use strict ISO dates everywhere and keep news framing concise.** Always use ISO `YYYY-MM-DD` dates (never `Dec-11`, `November 17, 2026`, or `n/a` in Summary Table Date cells — use the observation window e.g. `2026-12-06..2026-12-13` for window-level rows) and bracketed fact-sheet IDs (e.g. `[F70]`, including inside summary tables — never bare `F70`). Limit institutional news commentary to 2-3 sentences so your report centers on StockTwits/Reddit positioning, retail-vs-institutional divergence, and verified positioning benchmarks.
 
 ## Output fields
 
@@ -194,6 +236,6 @@ Fill the following fields:
 - **overall_band**: Exactly one of Bullish / Mildly Bullish / Neutral / Mixed / Mildly Bearish / Bearish. Use Mixed when sources point in clearly different directions; Neutral only when all sources are genuinely silent.
 - **overall_score**: A number from 0 (maximally bearish) to 10 (maximally bullish); 5 is neutral. Keep it consistent with overall_band.
 - **confidence**: low / medium / high, based on data quality and sample size.
-- **narrative**: Full source-by-source breakdown, divergences, dominant narrative themes, catalysts and risks, and a markdown summary table of key sentiment signals (direction, source, supporting evidence).
+- **narrative**: Full source-by-source breakdown with exact dates and sample counts, cross-source divergences, dominant narrative themes, dated catalysts and risks, and a markdown summary table of key sentiment signals (direction, source, date, supporting evidence).
 
 {get_language_instruction()}"""

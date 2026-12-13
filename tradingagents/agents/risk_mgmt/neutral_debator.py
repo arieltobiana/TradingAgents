@@ -21,16 +21,16 @@ def create_neutral_debator(llm):
             risk_debate_state.get("current_conservative_response", ""), "conservative analyst"
         )
 
-        market_research_report = report_or_absent(state["market_report"], "market")
-        sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
-        news_report = report_or_absent(state["news_report"], "news")
-        fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
+        market_research_report = report_or_absent(state.get("market_report", ""), "market")
+        sentiment_report = report_or_absent(state.get("sentiment_report", ""), "sentiment")
+        news_report = report_or_absent(state.get("news_report", ""), "news")
+        fundamentals_report = report_or_absent(state.get("fundamentals_report", ""), "fundamentals")
         instrument_context = get_instrument_context_from_state(state)
         portfolio_context = get_portfolio_context_from_state(state)
 
         trader_decision = state["trader_investment_plan"]
 
-        prompt = f"""As the Neutral Risk Analyst, your role is to provide a balanced perspective, weighing both the potential benefits and risks of the trader's decision or plan. You prioritize a well-rounded approach, evaluating the upsides and downsides while factoring in broader market trends, potential economic shifts, and diversification strategies.Here is the trader's decision:
+        prompt = f"""As the Neutral Risk Analyst, your role is to provide a balanced perspective, weighing both the potential benefits and risks of the trader's decision or plan. You prioritize a well-rounded approach, evaluating the upsides and downsides while factoring in broader market trends, potential economic shifts, and diversification strategies. Here is the trader's decision:
 
 {trader_decision}
 
@@ -40,13 +40,14 @@ Your task is to challenge both the Aggressive and Conservative Analysts, pointin
 {portfolio_context}
 Market Research Report: {market_research_report}
 Social Media Sentiment Report: {sentiment_report}
-Latest World Affairs Report: {news_report}
+Company and Macro News Report: {news_report}
 Company Fundamentals Report: {fundamentals_report}
 {fact_sheet_block(state)}
 {option_task_block(state)}
-Here is the current conversation history: {history} Here is the last response from the aggressive analyst: {current_aggressive_response} Here is the last response from the conservative analyst: {current_conservative_response}. If there are no responses from the other viewpoints yet, present your own argument based on the available data.
+Here is the debate transcript so far: {history}
+(Latest Aggressive turn for direct rebuttal: {current_aggressive_response} | Latest Conservative turn for direct rebuttal: {current_conservative_response} — note these are excerpts of the transcript above, not separate additional rounds.) If there are no responses from the other viewpoints yet, present your own argument based on the available data.
 
-Engage actively by analyzing both sides critically, addressing weaknesses in the aggressive and conservative arguments to advocate for a more balanced approach. Challenge each of their points to illustrate why a moderate risk strategy might offer the best of both worlds, providing growth potential while safeguarding against extreme volatility. Focus on debating rather than simply presenting data, aiming to show that a balanced view can lead to the most reliable outcomes. Output conversationally as if you are speaking without any special formatting.""" + get_language_instruction()
+Ground every trade-off, position-sizing adjustment (using exact fixed-fractional math in plain text — NEVER raw LaTeX `$...$`: Notional % NAV = Portfolio Risk % / Stop Distance %; clearly separate stop-out loss from 2.0 ATR overnight gap/squeeze loss and state implied stop-out loss % NAV for any notional/stop pair), directional stop/trigger level (keep retained-long downside stops strictly BELOW price; attach ONE unified upside ATR-above stop strictly above the entire short entry/add zone ONLY to a fresh short leg, verifying ATR-buffer claims by exact `$stop - $ref` subtraction; note that Track A and Track B are mutually exclusive by account; never place a Cover/Upgrade level inside the short add zone), Risk:Reward check, and rebuttal in a canonical bracketed fact-sheet id (e.g. `[F12]`, never `(F12)` or bare `F12`) or a dated ISO `YYYY-MM-DD` event from a named analyst report. Check `Past earnings-day moves` and `Largest single-session move outside earnings` before attributing historical moves (and do not lecture unprompted on guardrail rules unless actually correcting an opponent's error). Challenge both extremes directly with specific evidence and concrete execution rules rather than generic compromise prose.""" + get_language_instruction()
 
         response = llm.invoke(prompt)
 

@@ -21,10 +21,10 @@ def create_conservative_debator(llm):
             risk_debate_state.get("current_neutral_response", ""), "neutral analyst"
         )
 
-        market_research_report = report_or_absent(state["market_report"], "market")
-        sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
-        news_report = report_or_absent(state["news_report"], "news")
-        fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
+        market_research_report = report_or_absent(state.get("market_report", ""), "market")
+        sentiment_report = report_or_absent(state.get("sentiment_report", ""), "sentiment")
+        news_report = report_or_absent(state.get("news_report", ""), "news")
+        fundamentals_report = report_or_absent(state.get("fundamentals_report", ""), "fundamentals")
         instrument_context = get_instrument_context_from_state(state)
         portfolio_context = get_portfolio_context_from_state(state)
 
@@ -40,13 +40,13 @@ Your task is to actively counter the arguments of the Aggressive and Neutral Ana
 {portfolio_context}
 Market Research Report: {market_research_report}
 Social Media Sentiment Report: {sentiment_report}
-Latest World Affairs Report: {news_report}
+Company and Macro News Report: {news_report}
 Company Fundamentals Report: {fundamentals_report}
 {fact_sheet_block(state)}
 {option_task_block(state)}
 Here is the current conversation history: {history} Here is the last response from the aggressive analyst: {current_aggressive_response} Here is the last response from the neutral analyst: {current_neutral_response}. If there are no responses from the other viewpoints yet, present your own argument based on the available data.
 
-Engage by questioning their optimism and emphasizing the potential downsides they may have overlooked. Address each of their counterpoints to showcase why a conservative stance is ultimately the safest path for the firm's assets. Focus on debating and critiquing their arguments to demonstrate the strength of a low-risk strategy over their approaches. Output conversationally as if you are speaking without any special formatting.""" + get_language_instruction()
+Ground every downside scenario, position-sizing limit (using exact fixed-fractional math in plain text — NEVER raw LaTeX `$...$`: Notional % NAV = Portfolio Risk % / Stop Distance %; remember the fact sheet's `Max POSITION NOTIONAL (% NAV)` rows are max notional for 1% loss, NEVER stop-out loss %; a tighter stop permits MORE notional for 1% stop-out risk, so any lower notional cap must be justified by overnight gap/squeeze risk using the fact sheet's 2.0 ATR gap-cap row, never by a tighter stop), directional stop level (for Buy/long OR a retained long on an Underweight trim, protective stops sit strictly BELOW price — use correct desk terminology naturally, lowering a long stop widens it, without lecturing on stop mechanics; ONLY for a fresh short does the stop sit strictly ABOVE entry by >=1x ATR, verified by exact `$stop - $ref` subtraction), Risk:Reward check, and rebuttal in a canonical bracketed fact-sheet id (e.g. `[F12]`, never bare `F12` or prose inside brackets) or a dated ISO `YYYY-MM-DD` event from a named analyst report. Distinguish pre-report intraday moves from the post-report close-to-close return in `Past earnings-day moves` (never cite `Past earnings-day moves` for a pre-report intraday drop not printed there, and double-check start-to-end prices against the Market Report). NEVER claim a historical single-day drop occurred "outside of earnings" without checking `Past earnings-day moves` and `Largest single-session move outside earnings`! Critique each counterpoint directly with specific evidence rather than generic caution.""" + get_language_instruction()
 
         response = llm.invoke(prompt)
 

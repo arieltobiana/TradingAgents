@@ -86,6 +86,11 @@ def _report_parts(final_state: dict) -> list[tuple[str, str, list[tuple[str, str
                 written.append((agent, filename, value))
         if written:
             parts.append((heading, folder, written))
+    sheet = final_state.get("fact_sheet")
+    if (sheet or {}).get("facts"):
+        from tradingagents.agents.facts import render_fact_sheet
+
+        parts.append(("VI. Fact Sheet", "6_facts", [("Fact Sheet", "fact_sheet.md", render_fact_sheet(sheet))]))
     return parts
 
 
@@ -107,8 +112,15 @@ def write_report_tree(final_state: dict, ticker: str, save_path, settings: dict 
         (save_path / folder).mkdir(exist_ok=True)
         for _agent, filename, text in written:
             (save_path / folder / filename).write_text(text, encoding="utf-8")
-        content = "\n\n".join(f"### {agent}\n{text}" for agent, _filename, text in written)
-        sections.append(f"## {heading}\n\n{content}")
+        if len(written) == 1 and written[0][0] == "Fact Sheet":
+            body = written[0][2]
+            if body.startswith("FACT SHEET ("):
+                parts_split = body.split("\n\n", 1)
+                body = parts_split[1] if len(parts_split) == 2 else body
+            sections.append(f"## {heading}\n\n{body}")
+        else:
+            content = "\n\n".join(f"### {agent}\n{text}" for agent, _filename, text in written)
+            sections.append(f"## {heading}\n\n{content}")
 
     (save_path / "complete_report.md").write_text(
         _header(ticker, final_state, settings) + "\n\n".join(sections), encoding="utf-8"
@@ -133,4 +145,6 @@ def write_report_tree(final_state: dict, ticker: str, save_path, settings: dict 
         for _agent, filename, _path in agents:
             if (folder, filename) not in current_files:
                 (save_path / folder / filename).unlink(missing_ok=True)
+    if ("6_facts", "fact_sheet.md") not in current_files:
+        (save_path / "6_facts" / "fact_sheet.md").unlink(missing_ok=True)
     return save_path / "complete_report.md"

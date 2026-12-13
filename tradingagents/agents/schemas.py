@@ -18,6 +18,8 @@ so that:
 
 from __future__ import annotations
 
+import json
+import re
 from enum import StrEnum
 from typing import Literal
 
@@ -55,10 +57,23 @@ def _coerce_optional_float(value):
     try:
         return float(cleaned)
     except ValueError:
-        return None
+        # Salvage a single leading price followed only by a parenthetical label
+        # like "$27.39 (primary)" while still dropping ranges ("150-160") and hedges ("around 150").
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*\([^()]*\)", cleaned)
+        return float(m.group(1)) if m else None
 
 
-# A stock view is scored against realized returns at its own horizon, so a value
+_PAREN_FACT_ONLY = re.compile(r"\((F\d+(?:\s*(?:,|;|&|/|and|-|\u2013)\s*F?\d+)*)\)")
+_PAREN_FACT_TRAILING = re.compile(r"\(([^()\n]+?),\s*(F\d+(?:\s*(?:,|;|&|/|and|-|\u2013)\s*F?\d+)*)\)")
+
+
+def _normalize_fact_citations(text: str) -> str:
+    """Canonicalize stray parenthesized '(F21)' or '(1.0x ATR, F24)' refs into '[F21]' / '(1.0x ATR) [F24]'."""
+    if not text:
+        return text
+    text = _PAREN_FACT_ONLY.sub(r"[\1]", text)
+    text = _PAREN_FACT_TRAILING.sub(r"(\1) [\2]", text)
+    return text
 # that is not a clean direction and day count is dropped rather than guessed at:
 # a mis-read view would be scored as a call the model never made.
 VIEW_DIRECTIONS = ("up", "down", "flat")
@@ -93,6 +108,52 @@ def _coerce_view_days(value):
     if not days.is_integer() or not 1 <= days <= VIEW_MAX_DAYS:
         return None
     return int(days)
+
+
+_BULLET_PREFIX = re.compile(r"^(?:[-•*]\s+)")
+
+
+def _clean_bullet_item(text: str) -> str:
+    return _BULLET_PREFIX.sub("", text.strip()).strip()
+
+
+def _coerce_str_list(value) -> list[str]:
+    """Coerce None/nullish, a single/JSON string, or a sequence into a clean list[str]."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in _NULLISH_FLOAT:
+            return []
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                parsed = json.loads(stripped)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, list):
+                value = parsed
+            else:
+                lines = [_clean_bullet_item(line) for line in stripped.splitlines()]
+                return [line for line in lines if line and line.lower() not in _NULLISH_FLOAT]
+        else:
+            lines = [_clean_bullet_item(line) for line in stripped.splitlines()]
+            return [line for line in lines if line and line.lower() not in _NULLISH_FLOAT]
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            s = _clean_bullet_item(str(item))
+            if s and s.lower() not in _NULLISH_FLOAT:
+                out.append(s)
+        return out
+    return []
+
+
+def _render_bullet_section(heading: str, items: list[str]) -> list[str]:
+    if not items:
+        return []
+    return ["", f"**{heading}**:", *[f"- {item}" for item in items]]
 
 
 def render_view(direction: str | None, days: int | None) -> str:
@@ -156,30 +217,66 @@ class ResearchPlan(BaseModel):
     )
     rationale: str = Field(
         description=(
-            "Conversational summary of the key points from both sides of the "
-            "debate, ending with which arguments led to the recommendation. "
-            "Speak naturally, as if to a teammate."
+            "Evidence-first synthesis of the deciding arguments from the bull/bear "
+            "debate and all four analyst reports. Cite bracketed fact-sheet ids (e.g. [F12]) "
+            "or dated figures/events from named analyst reports for every major point. "
+            "Include an explicit valuation & cash-flow anchor citing available multiples "
+            "(Forward P/E, Implied current-FY P/E, EV/Rev, P/B) and OCF vs capex/FCF "
+            "whenever present on the fact sheet."
         ),
     )
     strategic_actions: str = Field(
         description=(
             "Concrete steps for the trader to implement the recommendation, "
-            "including sizing guidance relative to a standard allocation. The "
-            "research team does not see the caller's holdings; the trader and "
-            "portfolio manager apply the actual position."
+            "including sizing guidance relative to a standard allocation, entry/exit "
+            "trigger levels, and execution discipline. The research team does not "
+            "see the caller's holdings; the trader and portfolio manager apply the "
+            "actual position."
         ),
     )
+    key_evidence: list[str] = Field(
+        default_factory=list,
+        description=(
+            "3-6 concrete evidence items driving the recommendation; each cites a "
+            "fact-sheet id (e.g. [F12]) or a dated number/event from a named analyst report."
+        ),
+    )
+    dated_catalysts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Upcoming dated catalysts or scheduled triggers (e.g. next earnings date, "
+            "sector/company event) with expected direction or risk."
+        ),
+    )
+    what_would_change_the_view: list[str] = Field(
+        default_factory=list,
+        description=(
+            "ONLY invalidation, reversal, or rating-change triggers (concrete price "
+            "levels, fundamental thresholds, or dated outcomes that would make you "
+            "FLIP, UPGRADE, or DOWNGRADE this call). NEVER include trend-confirmation "
+            "or add-to-position triggers."
+        ),
+    )
+
+    @field_validator("key_evidence", "dated_catalysts", "what_would_change_the_view", mode="before")
+    @classmethod
+    def _coerce_lists(cls, v):
+        return _coerce_str_list(v)
 
 
 def render_research_plan(plan: ResearchPlan) -> str:
     """Render a ResearchPlan to markdown for storage and the trader's prompt context."""
-    return "\n".join([
+    parts = [
         f"**Recommendation**: {plan.recommendation.value}",
         "",
         f"**Rationale**: {plan.rationale}",
         "",
         f"**Strategic Actions**: {plan.strategic_actions}",
-    ])
+    ]
+    parts.extend(_render_bullet_section("Key Evidence", plan.key_evidence))
+    parts.extend(_render_bullet_section("Dated Catalysts", plan.dated_catalysts))
+    parts.extend(_render_bullet_section("What Would Change the View", plan.what_would_change_the_view))
+    return _normalize_fact_citations("\n".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -201,35 +298,107 @@ class TraderProposal(BaseModel):
     )
     reasoning: str = Field(
         description=(
-            "The case for this action, anchored in the analysts' reports and "
-            "the research plan. Two to four sentences."
+            "Concise, execution-focused case for this transaction anchored in the fact "
+            "sheet ([F#] ids), price structure, ATR/volatility, and upcoming catalysts. "
+            "Do NOT copy the Research Manager's rationale verbatim. Separate bearish "
+            "execution cleanly into two tracks when holdings are unspecified: "
+            "(1) Existing-long holders (trim levels + protective stop for any RETAINED "
+            "long strictly BELOW price using ATR-below rows; ATR-above levels are upside "
+            "pause-trim triggers, never retained-long stops); (2) Flat/new-capital accounts "
+            "(stay zero-weight OR optional fresh short with upside stop strictly ABOVE entry "
+            "by >=1x ATR). State implied Risk:Reward ratio against target_price, gap-execution "
+            "fallback, and fixed-fractional sizing math (Notional % NAV = Portfolio Risk % / Stop %)."
+        ),
+    )
+    execution_track: str | None = Field(
+        default=None,
+        description=(
+            "Optional short ONE-LINE plain-text label (<=15 words, NEVER a JSON object or dict) "
+            "naming which track entry_price/stop_loss/target_price belong to, e.g. "
+            "'Track B — optional tactical short only; Track A retained-long stop is $29.92'."
         ),
     )
     entry_price: float | None = Field(
         default=None,
         description=(
-            "Optional entry price target as an absolute number in the instrument's "
-            "quote currency (e.g. 189.5), never a percentage or a range. Omit it "
-            "if you cannot state a specific level."
+            "Entry/execution price as an absolute number in the instrument's quote "
+            "currency (e.g. 189.5), never a percentage or a range. Populate whenever an "
+            "immediate market tranche or concrete limit entry is prescribed."
         ),
     )
     stop_loss: float | None = Field(
         default=None,
         description=(
-            "Optional stop-loss as an absolute price in the instrument's quote "
-            "currency (e.g. 172.0), never a percentage. Convert a percentage "
-            "distance to the price level it implies, or omit it."
+            "Protective stop-loss as an absolute price in the instrument's quote "
+            "currency (e.g. 172.0), never a percentage. For Buy/long OR a retained-long "
+            "stop on an Underweight trim, stop_loss sits strictly BELOW entry_price (and moving "
+            "a long stop lower WIDENS risk, never 'tightens' it); ONLY for a fresh short does "
+            "stop_loss sit strictly ABOVE entry_price (by >=1x ATR measured from entry_price). "
+            "Never place an upside stop on a retained long."
+        ),
+    )
+    target_price: float | None = Field(
+        default=None,
+        description=(
+            "Optional directional target price in the instrument's quote currency "
+            "(strictly below entry for Sell/Underweight, strictly above for Buy/Overweight) "
+            "so Risk:Reward (|entry - target| / |stop - entry|) can be stress-tested."
         ),
     )
     position_sizing: str | None = Field(
         default=None,
-        description="Optional sizing guidance, e.g. '5% of portfolio'.",
+        description=(
+            "Risk-budgeted position size using exact fixed-fractional math: "
+            "'X% NAV (~Y% stop-out loss at Z% stop; ~W% loss on a 2x ATR gap)'. "
+            "CRITICAL: the fact sheet's 1.0/1.5/2.0 ATR sizing rows (e.g. 6.9%, 4.6%, 3.5%) "
+            "are MAX POSITION NOTIONAL % NAV for a 1.0% NAV loss — NEVER write "
+            "'stop-out loss <= 4.6% NAV' (write 'position notional <= 4.6% NAV so stop-out loss <= 1.0% NAV')."
+        ),
+    )
+    key_evidence: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Always leave empty [] — the Research Manager and Portfolio Manager own Key Evidence; "
+            "the Trader focuses strictly on execution levels, sizing, and timing."
+        ),
+    )
+    dated_catalysts: list[str] = Field(
+        default_factory=list,
+        description="Upcoming dated events (e.g. earnings date, macro/sector catalyst) that affect trade timing.",
+    )
+    what_would_change_the_view: list[str] = Field(
+        default_factory=list,
+        description=(
+            "ONLY trade-invalidation or reversal triggers with directional labels "
+            "(e.g. 'Upgrade/Cover if...'). NEVER include confirmation triggers, and NEVER "
+            "cite a price beyond stop_loss as occurring 'before the stop is hit'."
+        ),
     )
 
-    @field_validator("entry_price", "stop_loss", mode="before")
+    @field_validator("execution_track", mode="before")
+    @classmethod
+    def _clean_execution_track(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, dict):
+            return None
+        text = str(v).strip()
+        if not text or text.lower() in _NULLISH_FLOAT:
+            return None
+        # Never dump a minified JSON object into markdown if a model mis-fills this field.
+        if (text.startswith("{") and text.endswith("}")) or (text.startswith("[") and text.endswith("]")):
+            return None
+        return text
+
+    @field_validator("entry_price", "stop_loss", "target_price", mode="before")
     @classmethod
     def _nullish_float_to_none(cls, v):
         return _coerce_optional_float(v)
+
+    @field_validator("key_evidence", "dated_catalysts", "what_would_change_the_view", mode="before")
+    @classmethod
+    def _coerce_lists(cls, v):
+        return _coerce_str_list(v)
 
 
 def render_trader_proposal(proposal: TraderProposal) -> str:
@@ -244,17 +413,24 @@ def render_trader_proposal(proposal: TraderProposal) -> str:
         "",
         f"**Reasoning**: {proposal.reasoning}",
     ]
+    if proposal.execution_track:
+        parts.extend(["", f"**Execution Track**: {proposal.execution_track}"])
     # Named even when absent, so a reader can tell a level the trader chose not
     # to give from one the schema never asked for.
     for label, value in (("Entry Price", proposal.entry_price),
                          ("Stop Loss", proposal.stop_loss),
                          ("Position Sizing", proposal.position_sizing)):
         parts.extend(["", f"**{label}**: {value if value is not None and value != '' else 'not provided'}"])
+    if proposal.target_price is not None:
+        parts.extend(["", f"**Target Price**: {proposal.target_price}"])
+    parts.extend(_render_bullet_section("Key Evidence", proposal.key_evidence))
+    parts.extend(_render_bullet_section("Dated Catalysts", proposal.dated_catalysts))
+    parts.extend(_render_bullet_section("What Would Change the View", proposal.what_would_change_the_view))
     parts.extend([
         "",
         f"FINAL TRANSACTION PROPOSAL: **{proposal.action.value.upper()}**",
     ])
-    return "\n".join(parts)
+    return _normalize_fact_citations("\n".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -283,20 +459,62 @@ class PortfolioDecision(BaseModel):
     )
     executive_summary: str = Field(
         description=(
-            "A concise action plan covering entry strategy, position sizing, "
-            "key risk levels, and time horizon. Two to four sentences."
+            "A concise, scannable action plan formatted in 3-4 short paragraphs (separated by "
+            "blank lines: Track A, Track B, Sizing & Target — NEVER one giant wall-of-text "
+            "paragraph; no raw LaTeX or ALL-CAPS prompt jargon) covering: (1) mutually exclusive "
+            "two-track bearish execution — Track A (Existing Longs): NBBO-collared open de-risking "
+            "down to an Underweight target weight (strictly below the 1.0% NAV max-risk ceiling) "
+            "+ secondary strength trims + ONE unambiguous OMS downside stop; Track B (Flat/New "
+            "Capital): zero-weight default OR optional failed-bounce tactical short with locate/"
+            "borrow ceiling, put-spread fallback (tenor + max debit), weekday limit expiry, and "
+            "one unified upside stop; (2) observable gap fallbacks for both tracks; (3) exact "
+            "fixed-fractional sizing; (4) directional Price Target, Risk:Reward, and pre-earnings horizon."
         ),
     )
     investment_thesis: str = Field(
         description=(
-            "Detailed reasoning anchored in specific evidence from the analysts' "
-            "debate. If prior lessons are referenced in the prompt context, "
-            "incorporate them; otherwise rely solely on the current analysis."
+            "Fresh, scannable final synthesis formatted in 3-4 short paragraphs (separated by "
+            "blank lines: Technicals & Sector Peers, Fundamentals & Cash Flow, Valuation & Target, "
+            "Risk Debate & Provenance — NEVER one unbroken wall-of-text paragraph) anchored in "
+            "canonical bracketed [F#] ids. Preserve BOTH sides' fundamentals, sector peer "
+            "divergence (e.g. outperforming vs lagging peers from News Report), post-drawdown "
+            "insider sales, consensus revenue/EPS ramp, beta/vol/non-earnings gap move, primary "
+            "SEC filings vs secondary press vs [Unverified retail chatter], and what the Risk Debate changed."
+        ),
+    )
+    key_evidence: list[str] = Field(
+        default_factory=list,
+        description=(
+            "3-6 concrete evidence items driving the final decision (including valuation/consensus "
+            "and cash-flow context when present); each cites a bracketed fact-sheet id (e.g. [F12]) "
+            "or a dated number/event from a named analyst report."
+        ),
+    )
+    dated_catalysts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Upcoming dated catalysts or decision checkpoints (e.g. next earnings date, "
+            "company/sector events) with concrete ISO dates and expected impact."
+        ),
+    )
+    what_would_change_the_view: list[str] = Field(
+        default_factory=list,
+        description=(
+            "ONLY invalidation, reversal, or rating-change triggers (concrete price "
+            "levels, fundamental thresholds, or dated outcomes that would make you FLIP "
+            "or UPGRADE/DOWNGRADE this rating). NEVER include confirmation or add-to-position triggers."
         ),
     )
     price_target: float | None = Field(
         default=None,
-        description="Optional target price in the instrument's quote currency.",
+        description=(
+            "YOUR OWN directional target price as a bare float in the instrument's quote currency "
+            "over time_horizon (e.g. 27.39 — never a string with notes): MUST be strictly BELOW "
+            "Latest close for Sell/Underweight/down calls and strictly ABOVE Latest close for "
+            "Buy/Overweight/up calls. Whenever executive_summary states a numeric Price Target, "
+            "you MUST set price_target to that exact same float (never leave it None!). NEVER copy "
+            "Wall Street's analyst consensus target when your thesis disagrees with Street consensus."
+        ),
     )
     time_horizon: str | None = Field(
         default=None,
@@ -358,8 +576,13 @@ class PortfolioDecision(BaseModel):
     def _junk_days_to_none(cls, v):
         return _coerce_view_days(v)
 
+    @field_validator("key_evidence", "dated_catalysts", "what_would_change_the_view", mode="before")
+    @classmethod
+    def _coerce_lists(cls, v):
+        return _coerce_str_list(v)
 
-def render_pm_decision(decision: PortfolioDecision) -> str:
+
+def render_pm_decision(decision: PortfolioDecision, *, include_option: bool = True) -> str:
     """Render a PortfolioDecision back to the markdown shape the rest of the system expects.
 
     Memory log, CLI display, and saved report files all read this markdown,
@@ -374,19 +597,22 @@ def render_pm_decision(decision: PortfolioDecision) -> str:
         "",
         f"**Investment Thesis**: {decision.investment_thesis}",
     ]
+    parts.extend(_render_bullet_section("Key Evidence", decision.key_evidence))
+    parts.extend(_render_bullet_section("Dated Catalysts", decision.dated_catalysts))
+    parts.extend(_render_bullet_section("What Would Change the View", decision.what_would_change_the_view))
     # Named even when absent: a missing line reads as a field nobody asked for,
     # so a reader cannot tell "no target" from "target not reported".
     target = decision.price_target if decision.price_target is not None else "not provided"
     parts.extend(["", f"**Price Target**: {target}"])
     parts.extend(["", f"**Time Horizon**: {decision.time_horizon or 'not provided'}"])
     parts.extend(["", render_view(decision.view_direction, decision.view_horizon_days)])
-    if decision.option_contract:
+    if include_option and decision.option_contract:
         limit = decision.option_limit_price
         parts.extend(["", f"**Option**: {decision.option_contract}"
                       + (f" (limit {limit:.2f} per share)" if limit is not None else "")])
         if decision.option_plan:
             parts.extend(["", f"**Option Plan**: {decision.option_plan}"])
-    return "\n".join(parts)
+    return _normalize_fact_citations("\n".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -451,15 +677,17 @@ class SentimentReport(BaseModel):
     narrative: str = Field(
         description=(
             "Full sentiment report covering, in order: "
-            "(1) source-by-source breakdown with specific evidence (cite message "
-            "counts, ratios, notable posts); "
+            "(1) source-by-source breakdown centered on StockTwits/Reddit retail positioning, "
+            "message counts, ratios, notable dated posts, and verified fact-sheet positioning "
+            "benchmarks (cite bracketed [F#] ids) — limit institutional Yahoo headline tone "
+            "commentary to <=3 sentences without recapping individual articles; "
             "(2) cross-source divergences and alignments; "
             "(3) dominant narrative themes; "
-            "(4) catalysts and risks surfaced by the data; "
-            "(5) a markdown table summarising key sentiment signals, their "
-            "direction, source, and supporting evidence. "
-            "Keep it informative and substantive: develop each section thoroughly "
-            "with concrete evidence so every point adds new signal for the trader."
+            "(4) dated catalysts and risks — strictly separate confirmed fact-sheet/press "
+            "catalysts from '[Unverified StockTwits/Reddit claim]' items (never present retail "
+            "chatter about SEC filings or ATMs as confirmed corporate filings); "
+            "(5) a markdown table summarising key sentiment signals, direction, source, date, "
+            "and supporting evidence (using bracketed [F#] ids)."
         ),
     )
 

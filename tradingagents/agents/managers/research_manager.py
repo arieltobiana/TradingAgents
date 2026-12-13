@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
+from tradingagents.agents.context import (
+    get_instrument_context_from_state,
+    get_language_instruction,
+    report_or_absent,
+)
 from tradingagents.agents.facts import fact_sheet_block
 from tradingagents.agents.schemas import ResearchPlan, render_research_plan
 from tradingagents.agents.structured import (
@@ -20,8 +24,18 @@ def create_research_manager(llm):
         history = state["investment_debate_state"].get("history", "")
 
         investment_debate_state = state["investment_debate_state"]
+        market_report = report_or_absent(state.get("market_report", ""), "market")
+        sentiment_report = report_or_absent(state.get("sentiment_report", ""), "sentiment")
+        news_report = report_or_absent(state.get("news_report", ""), "news")
+        fundamentals_report = report_or_absent(state.get("fundamentals_report", ""), "fundamentals")
+        asset_type = state.get("asset_type", "stock")
+        fundamentals_label = (
+            "Company Fundamentals Report"
+            if asset_type == "stock"
+            else "Asset Fundamentals Report (may be unavailable for crypto)"
+        )
 
-        prompt = f"""As the Research Manager and debate facilitator, your role is to critically evaluate this round of debate and deliver a clear, actionable investment plan for the trader.
+        prompt = f"""As the Research Manager and debate facilitator, your role is to critically evaluate this round of debate against the fact sheet and the four analyst reports, and deliver a clear, evidence-backed investment plan for the trader.
 
 {instrument_context}
 
@@ -40,6 +54,12 @@ The debate always contains conflicting arguments; deciding which side is stronge
 
 {fact_sheet_block(state)}
 
+**Analyst Reports:**
+- Market Research Report: {market_report}
+- Social Media Sentiment Report: {sentiment_report}
+- Company and Macro News Report: {news_report}
+- {fundamentals_label}: {fundamentals_report}
+
 **Debate History:**
 {history}
 
@@ -48,8 +68,11 @@ The debate always contains conflicting arguments; deciding which side is stronge
 Write these sections, in this order, starting with the recommendation on its own line:
 
 - **Recommendation**: exactly one of Buy / Overweight / Hold / Underweight / Sell
-- **Rationale**: which arguments decided it
-- **Strategic Actions**: concrete steps for the trader, sized against a standard allocation
+- **Rationale**: which arguments decided it, citing bracketed fact-sheet ids (e.g. [F12]) and dated figures/events from named analyst reports; explicitly preserve key valuation multiples (including book value per share / P/B and implied current-FY vs next-FY P/E), consensus estimates/revisions (including any sequential revenue/EPS jump on the fact sheet), and OCF-vs-capex/FCF context whenever present. Distinguish secondary aggregator commentary from primary SEC filings (`Recent SEC filings` on the fact sheet), and note that relative performance vs SPY isolates broad-market beta while sector peers separate sector de-rating from idiosyncratic weakness.
+- **Strategic Actions**: concrete steps for the trader, sized against a standard allocation and calibrated to the fact sheet's ATR/volatility risk-budget row; for bearish calls (`Underweight`/`Sell`), distinguish immediate next-session de-risking down to the ATR notional cap from secondary strength trims for existing longs, vs zero-weight or optional bounce-short for flat capital.
+- **Key Evidence**: 3-6 cited evidence items (bracketed `[F#]` id or named analyst report + ISO date)
+- **Dated Catalysts**: upcoming dated events/triggers and expected impact
+- **What Would Change the View**: ONLY concrete invalidation, reversal, or rating-change triggers (never trend-confirmation or add-to-position triggers)
 
 {NO_EXTERNAL_TOOLS}""" + get_language_instruction()
 

@@ -3,6 +3,7 @@
 import functools
 import logging
 from collections.abc import Mapping
+from datetime import date, timedelta
 from typing import Any
 
 from tradingagents.dataflows.date_window import is_historical
@@ -166,6 +167,29 @@ def build_instrument_context(
             " Treat it as a crypto asset rather than a company, and do not "
             "assume company fundamentals are available."
         )
+    elif trade_date and not is_historical(trade_date):
+        try:
+            d = date.fromisoformat(str(trade_date)[:10])
+
+            def _add_weekdays(start: date, n: int) -> date:
+                cur = start
+                added = 0
+                while added < n:
+                    cur += timedelta(days=1)
+                    if cur.weekday() < 5:
+                        added += 1
+                return cur
+
+            nxt = _add_weekdays(d, 1)
+            plus5 = _add_weekdays(nxt, 4)  # 5 trading sessions inclusive of next session
+            context += (
+                f" Calendar anchor: analysis date {d:%Y-%m-%d} ({d:%A}); "
+                f"next trading session {nxt:%Y-%m-%d} ({nxt:%A}); "
+                f"5-session window ends {plus5:%Y-%m-%d} ({plus5:%A}) — "
+                "never set order expiry or execution dates on Saturday or Sunday."
+            )
+        except ValueError:
+            pass
     return context
 
 

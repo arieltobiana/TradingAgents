@@ -21,10 +21,10 @@ def create_aggressive_debator(llm):
             risk_debate_state.get("current_neutral_response", ""), "neutral analyst"
         )
 
-        market_research_report = report_or_absent(state["market_report"], "market")
-        sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
-        news_report = report_or_absent(state["news_report"], "news")
-        fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
+        market_research_report = report_or_absent(state.get("market_report", ""), "market")
+        sentiment_report = report_or_absent(state.get("sentiment_report", ""), "sentiment")
+        news_report = report_or_absent(state.get("news_report", ""), "news")
+        fundamentals_report = report_or_absent(state.get("fundamentals_report", ""), "fundamentals")
         instrument_context = get_instrument_context_from_state(state)
         portfolio_context = get_portfolio_context_from_state(state)
 
@@ -40,13 +40,13 @@ Your task is to create a compelling case for the trader's decision by questionin
 {portfolio_context}
 Market Research Report: {market_research_report}
 Social Media Sentiment Report: {sentiment_report}
-Latest World Affairs Report: {news_report}
+Company and Macro News Report: {news_report}
 Company Fundamentals Report: {fundamentals_report}
 {fact_sheet_block(state)}
 {option_task_block(state)}
 Here is the current conversation history: {history} Here are the last arguments from the conservative analyst: {current_conservative_response} Here are the last arguments from the neutral analyst: {current_neutral_response}. If there are no responses from the other viewpoints yet, present your own argument based on the available data.
 
-Engage actively by addressing any specific concerns raised, refuting the weaknesses in their logic, and asserting the benefits of risk-taking to outpace market norms. Maintain a focus on debating and persuading, not just presenting data. Challenge each counterpoint to underscore why a high-risk approach is optimal. Output conversationally as if you are speaking without any special formatting.""" + get_language_instruction()
+Ground every point, position-sizing argument (using exact fixed-fractional math in plain text — NEVER raw LaTeX `$...$`: Notional % NAV = Portfolio Risk % / Stop Distance %; remember a tighter stop allows MORE notional for 1% stop-out risk, and capping size lower is for overnight gap/squeeze risk using the fact sheet's 2.0 ATR gap-cap row), directional stop level (for Buy/long OR a retained long on an Underweight trim, protective stops sit strictly BELOW price — use natural desk terminology without lecturing on stop mechanics; ONLY for a fresh short does the stop sit strictly ABOVE entry by >=1x ATR, verified by exact `$stop - $ref` subtraction), Risk:Reward vs Target Price, and rebuttal in a canonical bracketed fact-sheet id (e.g. `[F12]`, never bare `F12` or prose inside brackets) or a dated ISO `YYYY-MM-DD` event from a named analyst report. If neither opponent has spoken yet, go straight into your direct critique of the Trader's execution plan without meta-commentary or inventing a strawman stance.""" + get_language_instruction()
 
         response = llm.invoke(prompt)
 

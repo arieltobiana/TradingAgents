@@ -61,21 +61,44 @@ def _search_news(canonical: str, limit: int) -> tuple[list, bool]:
     relevance-picked sample, and some are tagged loosely; only those tagged with
     the symbol are about it.
     """
-    search = yf_retry(lambda: yf.Search(canonical, news_count=limit))
-    if search is None:  # Yahoo answered "not found": its search is down
+    def _fetch():
+        search = yf.Search(canonical, news_count=limit)
+        if search is None:
+            return None
+        return (list(search.news or []), list(search.quotes or []))
+
+    result = yf_retry(_fetch)
+    if result is None:  # Yahoo answered "not found": its search is down
         return [], False
+    news_items, quotes = result
     tagged = [
-        a for a in (search.news or [])
+        a for a in news_items
         if canonical in (t.upper() for t in a.get("relatedTickers") or [])
     ]
-    knows = any((q.get("symbol") or "").upper() == canonical for q in search.quotes or [])
-    return tagged, knows or bool(search.news)
+    knows = any((q.get("symbol") or "").upper() == canonical for q in quotes)
+    return tagged, knows or bool(news_items)
+
+
+def _sort_newest_first(articles: list[dict]) -> list[dict]:
+    """Order articles newest-first by UTC publish time, with undated items last."""
+    def _key(article: dict):
+        pub = article.get("pub_date")
+        if pub is None:
+            return (0, datetime.min.replace(tzinfo=UTC))
+        pub_utc = pub.replace(tzinfo=UTC) if pub.tzinfo is None else pub.astimezone(UTC)
+        return (1, pub_utc)
+
+    return sorted(articles, key=_key, reverse=True)
 
 
 def _format_articles(articles: list[dict]) -> str:
     out = ""
     for data in articles:
         out += f"### {data['title']} (source: {data['publisher']})\n"
+        pub = data.get("pub_date")
+        if pub is not None:
+            pub_utc = pub if pub.tzinfo is None else pub.astimezone(UTC)
+            out += f"Published: {pub_utc.strftime('%Y-%m-%d')}\n"
         if data["summary"]:
             out += f"{data['summary']}\n"
         if data["link"]:
@@ -104,13 +127,25 @@ def get_news_yfinance(
     canonical = normalize_symbol(ticker)
     resolved = "" if canonical == ticker else f" (resolved to {canonical})"
     subject = f"news for {ticker}{resolved}"
-    feed = yf_retry(lambda: yf.Ticker(canonical).get_news(count=article_limit)) or []
+    feed_exc: VendorUnavailableError | None = None
+    try:
+        feed = yf_retry(lambda: yf.Ticker(canonical).get_news(count=article_limit)) or []
+    except VendorUnavailableError as exc:
+        # Global rate limit affects Search too; re-raise immediately without a second backoff.
+        if "rate limited" in str(exc).lower():
+            raise
+        feed_exc = exc
+        feed = []
     articles = [_extract_article_data(a) for a in feed]
     if not feed:
         found, answered = _search_news(canonical, article_limit)
         if not answered:
+            if feed_exc is not None:
+                raise feed_exc
             raise VendorUnavailableError(f"Yahoo Finance returned no news response for {canonical}")
         if not found:
+            if feed_exc is not None:
+                raise feed_exc
             # With the quote feed empty, no tagged article says nothing about the
             # company's news (Yahoo tags no article with most non-US listings).
             raise VendorUnavailableError(f"Yahoo Finance has no news articles tagged {canonical}")
@@ -119,7 +154,7 @@ def get_news_yfinance(
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     # Keep only articles within the requested window (look-ahead safe).
-    in_range = [a for a in articles if in_window(a["pub_date"], start_dt, end_dt)]
+    in_range = _sort_newest_first([a for a in articles if in_window(a["pub_date"], start_dt, end_dt)])
     if in_range:
         return f"## {ticker}{resolved} News, from {start_date} to {end_date}:\n\n{_format_articles(in_range)}"
 
@@ -138,9 +173,10 @@ def get_global_news_yfinance(
     as_of_date: str,
     look_back_days: int | None = None,
     limit: int | None = None,
+    query: str | None = None,
 ) -> str:
     """
-    Retrieve global/macro economic news using yfinance Search.
+    Retrieve global/macro or sector-specific news using yfinance Search.
 
     Args:
         as_of_date: Current date in yyyy-mm-dd format
@@ -148,16 +184,19 @@ def get_global_news_yfinance(
             ``global_news_lookback_days`` from the active config.
         limit: Maximum number of articles to return. ``None`` falls back to
             ``global_news_article_limit`` from the active config.
+        query: Optional focused search query (e.g. sector, peer, or company theme).
+            When omitted, falls back to ``global_news_queries`` from the active config.
 
     Returns:
-        Formatted string containing global news articles
+        Formatted string containing global or query-focused news articles
     """
     config = get_config()
     if look_back_days is None:
         look_back_days = config["global_news_lookback_days"]
     if limit is None:
         limit = config["global_news_article_limit"]
-    search_queries = config["global_news_queries"]
+    custom_query = (query or "").strip()
+    search_queries = [custom_query] if custom_query else config["global_news_queries"]
 
     curr_dt = datetime.strptime(as_of_date, "%Y-%m-%d")
     start_dt = curr_dt - relativedelta(days=look_back_days)
@@ -188,14 +227,16 @@ def get_global_news_yfinance(
         if len(in_window_news) >= limit:
             break
 
-    news_str = _format_articles(in_window_news[:limit])
+    news_str = _format_articles(_sort_newest_first(in_window_news)[:limit])
 
     # Nothing fell inside the window -> say so rather than return an
     # empty-bodied report (#993).
     if not news_str:
         # Results merge several fuzzy searches, so their timestamps prove no
         # continuous coverage; judge the window against the present only.
-        gap = coverage_gap((), start_date, as_of_date, "Yahoo Finance global news", "market news")
-        return gap or f"No global news found between {start_date} and {as_of_date}"
+        subject = f"news for '{custom_query}'" if custom_query else "market news"
+        gap = coverage_gap((), start_date, as_of_date, "Yahoo Finance global news", subject)
+        return gap or f"No {subject} found between {start_date} and {as_of_date}"
 
-    return f"## Global Market News, from {start_date} to {as_of_date}:\n\n{news_str}"
+    heading = f"Market News for '{custom_query}'" if custom_query else "Global Market News"
+    return f"## {heading}, from {start_date} to {as_of_date}:\n\n{news_str}"

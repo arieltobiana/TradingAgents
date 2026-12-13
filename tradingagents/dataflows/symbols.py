@@ -144,6 +144,22 @@ def normalize_symbol(raw: str) -> str:
     return canonical
 
 
+def resolve_benchmark(ticker: str, config: dict) -> str:
+    """Pick the benchmark ticker for ``ticker`` using ``benchmark_ticker`` or ``benchmark_map``.
+
+    Purely syntactic (no network calls) so both dataflows and memory layers can share it.
+    """
+    explicit = config.get("benchmark_ticker")
+    if explicit:
+        return normalize_symbol(explicit)
+    benchmark_map = config.get("benchmark_map", {})
+    ticker_upper = normalize_symbol(ticker)
+    for suffix, benchmark in benchmark_map.items():
+        if suffix and ticker_upper.endswith(suffix.upper()):
+            return benchmark
+    return benchmark_map.get("", "SPY")
+
+
 # Tickers can contain letters, digits, dot, dash, underscore, caret
 # (index symbols like ^GSPC), equals (futures like GC=F), and plus
 # (forex/CFD symbols like XAUUSD+). None of these enable directory

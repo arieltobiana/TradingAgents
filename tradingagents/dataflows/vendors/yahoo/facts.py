@@ -20,18 +20,23 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import asdict, dataclass
-from datetime import datetime
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
 
+from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.date_window import get_current_date
-from tradingagents.dataflows.symbols import normalize_symbol
+from tradingagents.dataflows.symbols import normalize_symbol, resolve_benchmark
 from tradingagents.dataflows.vendors.yahoo.ohlcv import load_ohlcv, yf_retry
 
 logger = logging.getLogger(__name__)
+
+_NY = ZoneInfo("America/New_York")
+_MAIN_UNIT = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+_EARNINGS_HISTORY = 8
 
 # 10-Q deadlines are 40-45 days after quarter end; a 10-K (fiscal Q4) is 60-90
 # days; foreign filers are later still.
@@ -60,7 +65,11 @@ class Fact:
         if self.unit == "money":
             return _money(v, self.currency)
         if self.unit == "price":
-            return f"{v:,.2f}"
+            if not self.currency or self.currency == "unknown-currency":
+                return f"{v:,.2f}"
+            sign = "-" if v < 0 else ""
+            prefix = "$" if self.currency == "USD" else f"{self.currency} "
+            return f"{sign}{prefix}{abs(v):,.2f}"
         if self.unit == "pct":
             signed = any(w in self.label.lower() for w in ("change", "growth", " vs "))
             return f"{v:+.1f}%" if signed else f"{v:.1f}%"
@@ -88,6 +97,7 @@ class _Sheet:
         self.facts: list[Fact] = []
         self.gaps: list[str] = []
         self.currency = "USD"
+        self.quote_currency = "USD"
 
     def add(self, label, value, unit, source) -> None:
         if value is None:
@@ -96,7 +106,12 @@ class _Sheet:
             value = float(value)
             if not math.isfinite(value):
                 return
-        currency = self.currency if unit == "money" else "USD"
+        if unit == "money":
+            currency = self.currency
+        elif unit == "price":
+            currency = self.quote_currency
+        else:
+            currency = "USD"
         self.facts.append(Fact(f"F{len(self.facts) + 1}", label, value, unit, source, currency))
 
 
@@ -129,7 +144,8 @@ def _price_facts(sheet: _Sheet, symbol: str, trade_date: str, asset_type: str) -
 
     for n in (1, 5, 20, 60):
         if len(close) > n:
-            sheet.add(f"Price change over last {n} sessions",
+            unit_lbl = "session" if n == 1 else "sessions"
+            sheet.add(f"Price change over last {n} {unit_lbl}",
                       (last / float(close.iloc[-1 - n]) - 1) * 100, "pct", src)
 
     peak = float(close.tail(10).max())
@@ -137,9 +153,14 @@ def _price_facts(sheet: _Sheet, symbol: str, trade_date: str, asset_type: str) -
     sheet.add("Current close vs highest close of last 10 sessions", (last / peak - 1) * 100, "pct", src)
 
     yr = df[df["Date"] > df["Date"].iloc[-1] - pd.Timedelta(days=365)]
-    sheet.add("52-week closing high", float(yr["Close"].max()), "price", src)
-    sheet.add("52-week closing low", float(yr["Close"].min()), "price", src)
-    sheet.add("Current close vs 52-week closing high", (last / float(yr["Close"].max()) - 1) * 100, "pct", src)
+    hi_idx = yr["Close"].idxmax()
+    lo_idx = yr["Close"].idxmin()
+    hi_val, hi_date = float(yr.loc[hi_idx, "Close"]), f"{yr.loc[hi_idx, 'Date']:%Y-%m-%d}"
+    lo_val, lo_date = float(yr.loc[lo_idx, "Close"]), f"{yr.loc[lo_idx, 'Date']:%Y-%m-%d}"
+    sheet.add(f"52-week closing high ({hi_date})", hi_val, "price", src)
+    sheet.add(f"52-week closing low ({lo_date})", lo_val, "price", src)
+    sheet.add("Current close vs 52-week closing high", (last / hi_val - 1) * 100, "pct", src)
+    sheet.add("Current close vs 52-week closing low", (last / lo_val - 1) * 100, "pct", src)
 
     for n in (50, 200):
         if len(close) >= n:
@@ -149,7 +170,9 @@ def _price_facts(sheet: _Sheet, symbol: str, trade_date: str, asset_type: str) -
         else:
             sheet.gaps.append(f"{n}-day SMA (only {len(close)} bars)")
 
-    sheet.add("10-day EMA", float(close.ewm(span=10, adjust=False).mean().iloc[-1]), "price", src)
+    ema10 = float(close.ewm(span=10, adjust=False).mean().iloc[-1])
+    sheet.add("10-day EMA", ema10, "price", src)
+    sheet.add("Close vs 10-day EMA", (last / ema10 - 1) * 100, "pct", src)
 
     delta = close.diff()
     up = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
@@ -159,10 +182,17 @@ def _price_facts(sheet: _Sheet, symbol: str, trade_date: str, asset_type: str) -
 
     tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
     atr = float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
+    atr_pct = atr / last * 100
     sheet.add("ATR(14), average daily range", atr, "price", src)
-    sheet.add("ATR(14) as % of close", atr / last * 100, "pct", src)
+    sheet.add("ATR(14) as % of close", atr_pct, "pct", src)
     for mult in (1.0, 1.5, 2.0):
-        sheet.add(f"Price {mult:g} ATR below close (stop reference)", last - mult * atr, "price", src)
+        sheet.add(f"Price {mult:g} ATR below close (long stop / short downside target)", last - mult * atr, "price", src)
+    for mult in (1.0, 1.5, 2.0):
+        sheet.add(f"Price {mult:g} ATR above close (short stop / upside resistance)", last + mult * atr, "price", src)
+    if atr_pct > 0:
+        sheet.add("Max POSITION NOTIONAL (% NAV) so 1.0 ATR stop-out loss = 1% NAV", 100.0 / (1.0 * atr_pct), "pct", src)
+        sheet.add("Max POSITION NOTIONAL (% NAV) so 1.5 ATR stop-out loss = 1% NAV", 100.0 / (1.5 * atr_pct), "pct", src)
+        sheet.add("Max POSITION NOTIONAL (% NAV) so 2.0 ATR gap loss = 1% NAV", 100.0 / (2.0 * atr_pct), "pct", src)
 
     daily = close.pct_change().dropna().tail(20)
     if len(daily) >= 10:
@@ -241,7 +271,17 @@ def _fundamental_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
     canonical = normalize_symbol(symbol)
     t = yf.Ticker(canonical)
     try:
-        sheet.currency = (yf_retry(lambda: t.info) or {}).get("financialCurrency") or "USD"
+        info_meta = yf_retry(lambda: t.info) or {}
+        sheet.currency = info_meta.get("financialCurrency") or "USD"
+        quote_ccy = info_meta.get("currency")
+        if quote_ccy:
+            sheet.quote_currency = quote_ccy
+            # Backfill true quote currency onto earlier price rows for non-US tickers (.L, .T, .DE, etc.).
+            if quote_ccy != "USD":
+                sheet.facts = [
+                    Fact(f.id, f.label, f.value, f.unit, f.source, quote_ccy) if f.unit == "price" else f
+                    for f in sheet.facts
+                ]
     except Exception:  # noqa: BLE001 — unknown currency is stated, not assumed away
         sheet.currency = "unknown-currency"
     try:
@@ -307,12 +347,22 @@ def _fundamental_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
                     sheet.add("Receivables vs revenue, year over year",
                               f"receivables grew {faster} than revenue: days sales outstanding {moved} "
                               f"from {yago_dso:.0f} to {now:.0f} days", "text", src)
+        bal_vals: dict[str, float] = {}
         for label, names in (("Cash and equivalents", ("Cash And Cash Equivalents",)),
                              ("Total debt", ("Total Debt",)),
                              ("Inventory", ("Inventory",))):
             s = _row(bal, *names)
             if s is not None:
-                sheet.add(f"{label}, latest quarter", float(s.iloc[0]), "money", src)
+                val = float(s.iloc[0])
+                bal_vals[label] = val
+                sheet.add(f"{label}, latest quarter", val, "money", src)
+        if "Cash and equivalents" in bal_vals and "Total debt" in bal_vals:
+            sheet.add(
+                "Net cash / (net debt), latest quarter (cash minus total debt)",
+                bal_vals["Cash and equivalents"] - bal_vals["Total debt"],
+                "money",
+                src,
+            )
         # Customer prepayments: revenue already paid for and not yet earned.
         # Left off the sheet, a true claim about it read as unverifiable and
         # was discounted (IREN, $1.84B at 2026-06-30).
@@ -337,6 +387,27 @@ def _fundamental_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
             # (IREN FY2026: $4.45B here, $3.0B in the 10-K).
             sheet.add("Free cash flow, latest quarter (vendor's definition of capital spending; "
                       "may differ from the filing)", float(fcf.iloc[0]), "money", src)
+
+    # Share count and YoY dilution (catches heavy equity issuance that revenue/margin rows hide).
+    shares = None
+    share_basis = ""
+    for candidate_label, frame_src, row_names in (
+        ("Diluted average share count", inc, ("Diluted Average Shares",)),
+        ("Basic average share count", inc, ("Basic Average Shares",)),
+        ("Period-end share count", bal, ("Ordinary Shares Number", "Share Issued")),
+    ):
+        if frame_src is not None and not frame_src.empty:
+            s = _row(frame_src, *row_names)
+            if s is not None and len(s) >= 1:
+                shares, share_basis = s, candidate_label
+                break
+    if shares is not None and len(shares) >= 1:
+        latest_sh = float(shares.iloc[0])
+        if latest_sh > 0:
+            sheet.add(f"{share_basis}, latest quarter (millions)", latest_sh / 1e6, "level", src)
+            yago = _dated(shares, shares.index[0], 365, _YEAR_AGO_TOLERANCE_DAYS)
+            if yago is not None and float(shares[yago]) > 0:
+                sheet.add("Share count change year over year", (latest_sh / float(shares[yago]) - 1) * 100, "pct", src)
 
 
 class _AllQuarters(set):
@@ -381,13 +452,457 @@ def _insider_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
 
 
 def _calendar_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
-    # The vendor's calendar is live-only: a past run would see a later date.
+    """Next earnings date (live-only) and historical earnings-day reactions (point-in-time safe)."""
+    canonical = normalize_symbol(symbol)
+    t = yf.Ticker(canonical)
+    live = trade_date >= get_current_date()
+    today = date.fromisoformat(trade_date)
+
+    events: list[tuple[pd.Timestamp, str]] = []
+    non_us = "." in canonical
+    try:
+        getter = getattr(t, "get_earnings_dates", None)
+        if callable(getter):
+            frame = yf_retry(lambda: getter(limit=_EARNINGS_HISTORY + 4))
+            if frame is not None and not getattr(frame, "empty", True):
+                for ts in frame.index:
+                    ts = pd.Timestamp(ts)
+                    local = ts.tz_convert(_NY) if ts.tzinfo else ts
+                    if non_us:
+                        # US Eastern hours do not classify foreign-exchange sessions.
+                        when = "time not confirmed"
+                    else:
+                        minutes = local.hour * 60 + local.minute
+                        when = (
+                            "before open" if minutes < 9 * 60 + 30
+                            else "after close" if minutes >= 16 * 60
+                            else "time not confirmed"
+                        )
+                    events.append((local, when))
+    except Exception:  # noqa: BLE001 — fall back to calendar below
+        events = []
+
+    added_next = False
+    if live and events:
+        upcoming = [e for e in events if e[0].date() >= today]
+        if upcoming:
+            next_report = min(upcoming, key=lambda e: e[0])
+            sheet.add(
+                "Next earnings report",
+                f"{next_report[0]:%Y-%m-%d} ({next_report[1]})",
+                "date",
+                "vendor earnings calendar",
+            )
+            added_next = True
+
+    if live and not added_next:
+        cal = yf_retry(lambda: getattr(t, "calendar", None)) or {}
+        dates = cal.get("Earnings Date") or [] if isinstance(cal, dict) else []
+        if dates:
+            sheet.add("Next scheduled earnings date", str(dates[0]), "date", "vendor calendar (live)")
+
+    if events:
+        try:
+            bars = load_ohlcv(symbol, trade_date, fill_gaps=False).copy()
+            bars["Date"] = pd.to_datetime(bars["Date"], errors="coerce").dt.normalize()
+            closes = bars.dropna(subset=["Date", "Close"]).set_index("Date")["Close"]
+            moves_list: list[tuple[str, float]] = []
+            for ts, when in events:
+                day = pd.Timestamp(ts.date())
+                if day >= pd.Timestamp(trade_date) or when == "time not confirmed":
+                    continue
+                before = closes[closes.index < day] if when != "after close" else closes[closes.index <= day]
+                after = closes[closes.index >= day] if when != "after close" else closes[closes.index > day]
+                if before.empty or after.empty:
+                    continue
+                b_day, a_day = before.index[-1], after.index[0]
+                tag = "AMC" if when == "after close" else "BMO"
+                moves_list.append((
+                    f"{day:%Y-%m-%d} {tag} ({b_day:%Y-%m-%d}->{a_day:%Y-%m-%d})",
+                    (float(after.iloc[0]) / float(before.iloc[-1]) - 1) * 100,
+                ))
+                if len(moves_list) == _EARNINGS_HISTORY:
+                    break
+            if moves_list:
+                abs_moves = [abs(m) for _, m in moves_list]
+                sheet.add(
+                    f"Average absolute earnings-day move, last {len(abs_moves)} reports",
+                    sum(abs_moves) / len(abs_moves),
+                    "pct",
+                    "daily closes around past report dates",
+                )
+                sheet.add(
+                    f"Largest absolute earnings-day move, last {len(abs_moves)} reports",
+                    max(abs_moves),
+                    "pct",
+                    "daily closes around past report dates",
+                )
+                sheet.add(
+                    "Past earnings-day moves, pre-report close to first post-report close (newest first)",
+                    ", ".join(f"{d}: {m:+.1f}%" for d, m in moves_list),
+                    "text",
+                    "daily closes around past report dates",
+                )
+            # Compute largest single-session move OUTSIDE earnings (+-1 trading day) over last 60 sessions
+            # so downstream agents never mislabel an earnings-day drop as an unscheduled gap.
+            recent_bars = closes.tail(61)
+            if len(recent_bars) >= 5:
+                rets = recent_bars.pct_change().dropna() * 100
+                earnings_days = {pd.Timestamp(ts.date()) for ts, _ in events}
+                bar_idx = list(closes.index)
+                excluded = set()
+                for ed in earnings_days:
+                    excluded.add(ed)
+                    pos = closes.index.searchsorted(ed)
+                    for adj in (pos - 1, pos, pos + 1):
+                        if 0 <= adj < len(bar_idx):
+                            excluded.add(bar_idx[adj])
+                non_earn = rets[~rets.index.isin(excluded)]
+                if not non_earn.empty:
+                    worst_dt = non_earn.abs().idxmax()
+                    worst_pct = float(non_earn.loc[worst_dt])
+                    sheet.add(
+                        "Largest single-session move outside earnings (±1 trading day), last 60 sessions",
+                        f"{worst_dt:%Y-%m-%d}: {worst_pct:+.1f}%",
+                        "text",
+                        "daily bars excluding earnings dates",
+                    )
+        except Exception:  # noqa: BLE001 — price history unavailable
+            pass
+
+
+def _benchmark_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
+    """Point-in-time relative performance against the regional benchmark."""
+    canonical = normalize_symbol(symbol)
+    benchmark = resolve_benchmark(symbol, get_config())
+    if not benchmark or normalize_symbol(benchmark) == canonical:
+        return
+    try:
+        stock_df = load_ohlcv(symbol, trade_date, fill_gaps=False).copy()
+        bench_df = load_ohlcv(benchmark, trade_date, fill_gaps=False).copy()
+    except Exception:  # noqa: BLE001 — benchmark optional
+        return
+    for frame in (stock_df, bench_df):
+        frame["Date"] = pd.to_datetime(frame["Date"], errors="coerce").dt.normalize()
+    s = (
+        stock_df.dropna(subset=["Date", "Close"])
+        .loc[lambda d: (d["Date"] <= pd.Timestamp(trade_date)) & (d["Close"] > 0)]
+        .drop_duplicates(subset=["Date"], keep="last")
+        .set_index("Date")["Close"]
+        .sort_index()
+    )
+    b = (
+        bench_df.dropna(subset=["Date", "Close"])
+        .loc[lambda d: (d["Date"] <= pd.Timestamp(trade_date)) & (d["Close"] > 0)]
+        .drop_duplicates(subset=["Date"], keep="last")
+        .set_index("Date")["Close"]
+        .sort_index()
+    )
+    aligned = pd.concat({"stock": s, "bench": b}, axis=1).dropna()
+    if len(aligned) < 6:
+        return
+    last_date = f"{aligned.index[-1]:%Y-%m-%d}"
+    src = f"daily bars vs {benchmark} through {last_date}"
+    s_last, b_last = float(aligned["stock"].iloc[-1]), float(aligned["bench"].iloc[-1])
+    for n in (5, 20, 60):
+        if len(aligned) > n:
+            s_ret = (s_last / float(aligned["stock"].iloc[-1 - n]) - 1) * 100
+            b_ret = (b_last / float(aligned["bench"].iloc[-1 - n]) - 1) * 100
+            sheet.add(f"Relative performance vs {benchmark}, last {n} sessions", s_ret - b_ret, "pct", src)
+
+
+def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
+    """Live-only valuation multiples, analyst targets, consensus estimates, surprises, and revisions."""
     if trade_date < get_current_date():
         return
-    cal = yf_retry(lambda: yf.Ticker(normalize_symbol(symbol)).calendar) or {}
-    dates = cal.get("Earnings Date") or []
-    if dates:
-        sheet.add("Next scheduled earnings date", str(dates[0]), "date", "vendor calendar (live)")
+    canonical = normalize_symbol(symbol)
+    t = yf.Ticker(canonical)
+    saved_currency = sheet.currency
+    latest_close = next((float(f.value) for f in sheet.facts if f.label == "Latest close" and isinstance(f.value, (int, float))), None)
+
+    # 1) Valuation multiples & short interest from Ticker.info
+    try:
+        info = yf_retry(lambda: getattr(t, "info", None)) or {}
+        if isinstance(info, dict) and info:
+            quote = info.get("currency")
+            main_ccy = _MAIN_UNIT.get(quote, quote) if quote else "unknown-currency"
+            if quote:
+                sheet.quote_currency = quote
+                sheet.facts = [
+                    replace(f, currency=quote) if f.unit == "price" and (not f.currency or f.currency != quote) else f
+                    for f in sheet.facts
+                ]
+            src = "Yahoo quote overview (live)"
+            sheet.currency = main_ccy
+            sheet.add("Market cap", info.get("marketCap"), "money", src)
+            sheet.add("Enterprise value", info.get("enterpriseValue"), "money", src)
+            sheet.currency = saved_currency
+            bvps = info.get("bookValue")
+            pb_val = info.get("priceToBook")
+            if not (isinstance(bvps, (int, float)) and math.isfinite(bvps) and bvps > 0):
+                if (
+                    latest_close
+                    and isinstance(pb_val, (int, float))
+                    and math.isfinite(pb_val)
+                    and pb_val > 0
+                ):
+                    bvps = latest_close / pb_val
+            if isinstance(bvps, (int, float)) and math.isfinite(bvps) and bvps > 0:
+                sheet.add("Book value per share", float(bvps), "price", src)
+            for label, key, require_pos in (
+                ("Trailing P/E (TTM)", "trailingPE", True),
+                ("Forward P/E (next FY)", "forwardPE", True),
+                ("PEG ratio", "pegRatio", True),
+                ("Price / sales (TTM)", "priceToSalesTrailing12Months", True),
+                ("Enterprise value / revenue (TTM)", "enterpriseToRevenue", True),
+                ("Enterprise value / EBITDA", "enterpriseToEbitda", True),
+                ("Price / book", "priceToBook", True),
+            ):
+                val = info.get(key)
+                if isinstance(val, (int, float)) and math.isfinite(val):
+                    if require_pos and val <= 0:
+                        continue
+                    sheet.add(label, val, "x", src)
+            short_pct = info.get("shortPercentOfFloat")
+            if isinstance(short_pct, (int, float)) and math.isfinite(short_pct):
+                sheet.add("Short interest (% of float)", short_pct * 100, "pct", src)
+            beta = info.get("beta")
+            if isinstance(beta, (int, float)) and math.isfinite(beta):
+                sheet.add("Beta", beta, "level", src)
+    except Exception:  # noqa: BLE001
+        sheet.currency = saved_currency
+
+    # 2) Analyst price targets
+    try:
+        targets = yf_retry(lambda: getattr(t, "analyst_price_targets", None))
+        if isinstance(targets, dict) and targets:
+            src = "Yahoo analyst consensus (live)"
+            mean = targets.get("mean")
+            low, high = targets.get("low"), targets.get("high")
+            if isinstance(mean, (int, float)) and math.isfinite(mean):
+                sheet.add("Analyst price target (mean)", mean, "price", src)
+                cur = latest_close or targets.get("current")
+                if isinstance(cur, (int, float)) and cur > 0 and math.isfinite(cur):
+                    sheet.add("Analyst mean target vs latest close", (mean / cur - 1) * 100, "pct", src)
+            if (
+                isinstance(low, (int, float)) and isinstance(high, (int, float))
+                and math.isfinite(low) and math.isfinite(high)
+            ):
+                p = "$" if sheet.quote_currency == "USD" else f"{sheet.quote_currency} "
+                sheet.add("Analyst price target range (low-high)", f"{p}{low:,.2f}-{p}{high:,.2f}", "text", src)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 3) Consensus EPS & revenue estimates (current quarter, current FY, next FY)
+    saved_qccy = sheet.quote_currency
+    try:
+        eps_est = yf_retry(lambda: getattr(t, "earnings_estimate", None))
+        if isinstance(eps_est, pd.DataFrame) and not eps_est.empty:
+            src = "Yahoo analyst consensus (live)"
+            for period, plabel in (
+                ("0q", "current quarter"),
+                ("0y", "current fiscal year"),
+                ("+1y", "next fiscal year"),
+            ):
+                if period in eps_est.index:
+                    row = eps_est.loc[period]
+                    avg = row.get("avg")
+                    year_ago = row.get("yearAgoEps")
+                    n_analysts = row.get("numberOfAnalysts")
+                    growth = row.get("growth")
+                    ccy = row.get("currency")
+                    eps_ccy = str(ccy) if pd.notna(ccy) and str(ccy) else saved_qccy
+                    suffix = f" ({int(n_analysts)} analysts)" if pd.notna(n_analysts) else ""
+                    if pd.notna(avg):
+                        sheet.quote_currency = eps_ccy
+                        sheet.add(f"Consensus EPS estimate, {plabel}{suffix}", float(avg), "price", src)
+                        sheet.quote_currency = saved_qccy
+                        if period == "0y" and latest_close and float(avg) > 0 and eps_ccy == saved_qccy:
+                            sheet.add("Implied P/E (current FY consensus)", latest_close / float(avg), "x", src)
+                    # Only emit EPS growth % when both bases are positive and non-tiny
+                    # (sign flips like +0.03 -> -1.25 produce meaningless -4,225% noise).
+                    if (
+                        pd.notna(growth)
+                        and pd.notna(avg)
+                        and pd.notna(year_ago)
+                        and float(year_ago) >= 0.05
+                        and float(avg) > 0
+                    ):
+                        sheet.add(f"Consensus EPS growth (year over year), {plabel}", float(growth) * 100, "pct", src)
+    except Exception:  # noqa: BLE001
+        sheet.quote_currency = saved_qccy
+
+    try:
+        rev_est = yf_retry(lambda: getattr(t, "revenue_estimate", None))
+        if isinstance(rev_est, pd.DataFrame) and not rev_est.empty:
+            src = "Yahoo analyst consensus (live)"
+            latest_q_rev = next(
+                (
+                    f
+                    for f in sheet.facts
+                    if f.label.startswith("Revenue, latest quarter (")
+                    and isinstance(f.value, (int, float))
+                    and f.value > 0
+                ),
+                None,
+            )
+            for period, plabel in (
+                ("0q", "current quarter"),
+                ("0y", "current fiscal year"),
+                ("+1y", "next fiscal year"),
+            ):
+                if period in rev_est.index:
+                    row = rev_est.loc[period]
+                    avg = row.get("avg")
+                    growth = row.get("growth")
+                    ccy = row.get("currency")
+                    est_ccy = str(ccy) if pd.notna(ccy) and str(ccy) else saved_currency
+                    if pd.notna(avg):
+                        sheet.currency = est_ccy
+                        sheet.add(f"Consensus revenue estimate, {plabel}", float(avg), "money", src)
+                        sheet.currency = saved_currency
+                        if (
+                            period == "0q"
+                            and latest_q_rev is not None
+                            and float(avg) > 0
+                            and (not latest_q_rev.currency or not est_ccy or latest_q_rev.currency == est_ccy)
+                        ):
+                            seq_pct = (float(avg) / float(latest_q_rev.value) - 1) * 100
+                            sheet.add(
+                                "Implied sequential revenue change (current quarter consensus vs latest reported quarter)",
+                                seq_pct,
+                                "pct",
+                                src,
+                            )
+                    if pd.notna(growth):
+                        sheet.add(f"Consensus revenue growth (year over year), {plabel}", float(growth) * 100, "pct", src)
+    except Exception:  # noqa: BLE001
+        sheet.currency = saved_currency
+
+    # 4) Quarterly EPS surprise history
+    try:
+        hist = yf_retry(lambda: getattr(t, "earnings_history", None))
+        if isinstance(hist, pd.DataFrame) and not hist.empty and "surprisePercent" in hist.columns:
+            src = "Yahoo earnings history (live)"
+            recent = hist.dropna(subset=["surprisePercent"]).tail(4)
+            if not recent.empty:
+                entries = []
+                beats = 0
+                for idx, row in recent.iloc[::-1].iterrows():
+                    sp = float(row["surprisePercent"]) * 100
+                    if sp > 0:
+                        beats += 1
+                    qdate = f"{pd.Timestamp(idx):%Y-%m-%d}" if not isinstance(idx, str) else idx
+                    entries.append(f"{qdate}: {sp:+.1f}%")
+                sheet.add(f"Quarterly EPS surprises (last {len(entries)}, newest first)", ", ".join(entries), "text", src)
+                sheet.add(f"EPS beat count, last {len(entries)} quarters", f"{beats}/{len(entries)}", "text", src)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 5) EPS estimate revisions & recommendations summary
+    try:
+        rev = yf_retry(lambda: getattr(t, "eps_revisions", None))
+        if isinstance(rev, pd.DataFrame) and not rev.empty:
+            src = "Yahoo analyst consensus (live)"
+            cols = {str(c).lower(): c for c in rev.columns}
+            up30_col, dn30_col = cols.get("uplast30days"), cols.get("downlast30days")
+            if up30_col and dn30_col:
+                for period, plabel in (("0q", "current quarter"), ("0y", "current fiscal year")):
+                    if period in rev.index:
+                        up30, dn30 = rev.loc[period, up30_col], rev.loc[period, dn30_col]
+                        if pd.notna(up30) and pd.notna(dn30):
+                            sheet.add(f"EPS revisions ({plabel}, last 30 days)", f"{int(up30)} up / {int(dn30)} down", "text", src)
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        recs = yf_retry(lambda: getattr(t, "recommendations_summary", None))
+        if isinstance(recs, pd.DataFrame) and not recs.empty and "period" in recs.columns:
+            cur_rec = recs[recs["period"] == "0m"]
+            if not cur_rec.empty:
+                r = cur_rec.iloc[0]
+                parts = [
+                    f"{int(r[col])} {label}"
+                    for col, label in (
+                        ("strongBuy", "Strong Buy"),
+                        ("buy", "Buy"),
+                        ("hold", "Hold"),
+                        ("sell", "Sell"),
+                        ("strongSell", "Strong Sell"),
+                    )
+                    if col in r and pd.notna(r[col])
+                ]
+                if parts:
+                    sheet.add("Wall Street analyst ratings (current month)", ", ".join(parts), "text", "Yahoo analyst consensus (live)")
+    except Exception:  # noqa: BLE001
+        pass
+
+    sheet.currency = saved_currency
+
+
+_SEC_MATERIAL_FORMS = frozenset({
+    "8-K", "8-K/A", "PRE 14A", "DEF 14A", "DEFA14A",
+    "S-3", "S-3ASR", "S-3/A", "424B5", "424B3",
+    "10-Q", "10-Q/A", "10-K", "10-K/A", "20-F", "6-K",
+    "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "S-8",
+})
+_NOTABLE_EXHIBITS = ("EX-1.1", "EX-5.1", "EX-10.1", "EX-10.2", "EX-99.1")
+
+
+def _sec_filing_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
+    """Point-in-time recent SEC filings index (90-day lookback through trade_date)."""
+    canonical = normalize_symbol(symbol)
+    if "." in canonical:
+        return
+    t = yf.Ticker(canonical)
+    raw = yf_retry(lambda: getattr(t, "sec_filings", None))
+    if not isinstance(raw, list) or not raw:
+        return
+    as_of = date.fromisoformat(trade_date)
+    cutoff = date.fromordinal(as_of.toordinal() - 90)
+    matched: list[tuple[date, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        f_date = item.get("date")
+        if isinstance(f_date, str):
+            try:
+                f_date = date.fromisoformat(f_date[:10])
+            except ValueError:
+                continue
+        elif not isinstance(f_date, date):
+            continue
+        if f_date > as_of or f_date < cutoff:
+            continue
+        form = str(item.get("type") or "").strip().upper()
+        if form not in _SEC_MATERIAL_FORMS:
+            continue
+        title = str(item.get("title") or "").strip()
+        exhibits = item.get("exhibits") if isinstance(item.get("exhibits"), dict) else {}
+        notable = [k for k in _NOTABLE_EXHIBITS if k in exhibits][:3]
+        detail = title
+        if notable:
+            detail = f"{title}; exhibits: {', '.join(notable)}" if title else f"exhibits: {', '.join(notable)}"
+        entry = f"{f_date:%Y-%m-%d} {form} ({detail})" if detail else f"{f_date:%Y-%m-%d} {form}"
+        matched.append((f_date, entry))
+    if not matched:
+        return
+    matched.sort(key=lambda x: x[0], reverse=True)
+    # Deduplicate identical entries while keeping newest-first order, capped at 8.
+    seen: set[str] = set()
+    entries: list[str] = []
+    for _, entry in matched:
+        if entry not in seen:
+            seen.add(entry)
+            entries.append(entry)
+        if len(entries) >= 8:
+            break
+    sheet.add(
+        "Recent SEC filings, last 90 days (newest first)",
+        "; ".join(entries),
+        "text",
+        f"SEC filing index via Yahoo through {trade_date}",
+    )
 
 
 # ------------------------------------------------------------------ assembly
@@ -402,8 +917,14 @@ def build_fact_sheet(symbol: str, trade_date: str, asset_type: str = "stock",
     sheet = _Sheet()
     sections = [("price", lambda s, sym, d: _price_facts(s, sym, d, asset_type))]
     if asset_type == "stock":
-        sections += [("fundamentals", _fundamental_facts), ("insiders", _insider_facts),
-                     ("calendar", _calendar_facts)]
+        sections += [
+            ("fundamentals", _fundamental_facts),
+            ("insiders", _insider_facts),
+            ("sec_filings", _sec_filing_facts),
+            ("calendar", _calendar_facts),
+            ("benchmark", _benchmark_facts),
+            ("valuation", _valuation_and_consensus_facts),
+        ]
     if option_right and asset_type == "stock":
         from tradingagents.dataflows.vendors.options import option_facts
 

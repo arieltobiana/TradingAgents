@@ -178,7 +178,8 @@ def vendor_unavailable(method: str, error: Exception) -> str:
     return (
         f"DATA_UNAVAILABLE: no configured vendor could serve {method} right now "
         f"({error}). This says nothing about the instrument; report the "
-        f"data as unavailable and do not estimate or fabricate values."
+        f"data as unavailable and do not estimate or fabricate values. "
+        f"Do not retry this tool with different dates or parameters in this run."
     )
 
 
@@ -288,9 +289,14 @@ def route_to_vendor(method: str, *args, **kwargs):
     if first_error is not None:
         if category in OPTIONAL_CATEGORIES:
             logger.warning("Optional %s unavailable for %s: %s", category, method, first_error)
+            if isinstance(first_error, VendorNotConfiguredError):
+                return (
+                    f"DATA_UNAVAILABLE: optional {category} is not configured for this run "
+                    f"({first_error}). Proceed without it; do not call this tool again or fabricate values."
+                )
             return (
                 f"DATA_UNAVAILABLE: optional {category} could not be retrieved "
-                f"({first_error}). Proceed without it; do not fabricate values."
+                f"({first_error}). Proceed without it; do not retry this tool or fabricate values."
             )
         raise first_error
 

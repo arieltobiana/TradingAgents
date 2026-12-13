@@ -7,34 +7,10 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from tradingagents.dataflows.symbols import normalize_symbol
+from tradingagents.dataflows.symbols import normalize_symbol, resolve_benchmark
 from tradingagents.dataflows.vendors.yahoo.market import get_closes
 
 logger = logging.getLogger(__name__)
-
-
-def resolve_benchmark(ticker: str, config: dict) -> str:
-    """Pick the benchmark ticker for alpha calculation against ``ticker``.
-
-    ``config["benchmark_ticker"]`` overrides everything when set; otherwise
-    the suffix map matches the ticker's exchange suffix (e.g. ``.T`` for
-    Tokyo). US-listed tickers without a dotted suffix fall through to the
-    empty-suffix entry (SPY by default). Unrecognised suffixes, including
-    US tickers with dots like ``BRK.B``, also take the empty-suffix entry.
-    Returns are compared as percentages, each in its own currency.
-    """
-
-    explicit = config.get("benchmark_ticker")
-    if explicit:
-        # Same alias mapping as the analyzed ticker; an unmapped alias finds
-        # no prices, and the decision would stay pending for good.
-        return normalize_symbol(explicit)
-    benchmark_map = config.get("benchmark_map", {})
-    ticker_upper = normalize_symbol(ticker)
-    for suffix, benchmark in benchmark_map.items():
-        if suffix and ticker_upper.endswith(suffix.upper()):
-            return benchmark
-    return benchmark_map.get("", "SPY")
 
 
 def _now() -> pd.Timestamp:

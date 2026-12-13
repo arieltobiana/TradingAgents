@@ -196,22 +196,29 @@ def get_global_news(
     curr_date: Annotated[str, "Current date in yyyy-mm-dd format"],
     look_back_days: Annotated[int | None, "Days to look back; omit to use the configured default"] = None,
     limit: Annotated[int | None, "Max articles to return; omit to use the configured default"] = None,
+    query: Annotated[str | None, "Optional focused search query (e.g. sector, peer, or company catalyst theme); omit for broad macro headlines"] = None,
     trade_date: Annotated[str, InjectedState("trade_date")] = "",
 ) -> str:
     """
-    Retrieve global news data.
+    Retrieve global macro or sector/peer-focused news data.
     Uses the configured news_data vendor. Defaults for look_back_days and
     limit come from DEFAULT_CONFIG (global_news_lookback_days,
-    global_news_article_limit); pass explicit values to override.
+    global_news_article_limit); pass explicit values to override. Pass ``query``
+    to search for sector, peer, or industry catalysts relevant to the analyzed
+    instrument instead of generic macro headlines.
 
     Args:
         curr_date (str): Current date in yyyy-mm-dd format
         look_back_days (int): Number of days to look back; omit to inherit config
         limit (int): Maximum number of articles to return; omit to inherit config
+        query (str): Optional sector/peer/theme search query
 
     Returns:
-        str: A formatted string containing global news data
+        str: A formatted string containing news data
     """
+    clean_query = (query or "").strip()
+    if clean_query:
+        return route_to_vendor("get_global_news", as_of(curr_date, trade_date), look_back_days, limit, clean_query)
     return route_to_vendor("get_global_news", as_of(curr_date, trade_date), look_back_days, limit)
 
 

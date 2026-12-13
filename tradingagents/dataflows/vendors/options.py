@@ -429,24 +429,27 @@ def option_facts(sheet, symbol: str, trade_date: str, right: str, cache_dir: str
         sheet.add("Put/call open-interest ratio (whole chain)", oi_p / oi_c, "x", src)
 
     # Earnings: the next report, and how the stock reacted to past ones.
+    existing_labels = {f.label for f in sheet.facts}
     next_report = None
     try:
         events = earnings_events(symbol)
         upcoming = [e for e in events if e[0].date() >= today]
         if upcoming:
             next_report = min(upcoming, key=lambda e: e[0])
-            sheet.add("Next earnings report", f"{next_report[0]:%Y-%m-%d} ({next_report[1]})", "date",
-                      "vendor earnings calendar")
-        reactions = earnings_reactions(symbol, trade_date, events)
-        if reactions:
-            moves = [abs(m) for _, m in reactions]
-            sheet.add(f"Average absolute earnings-day move, last {len(moves)} reports",
-                      sum(moves) / len(moves), "pct", "daily closes around past report dates")
-            sheet.add(f"Largest absolute earnings-day move, last {len(moves)} reports", max(moves), "pct",
-                      "daily closes around past report dates")
-            sheet.add("Past earnings-day moves (newest first)",
-                      ", ".join(f"{d}: {m:+.1f}%" for d, m in reactions), "text",
-                      "daily closes around past report dates")
+            if not ({"Next earnings report", "Next scheduled earnings date"} & existing_labels):
+                sheet.add("Next earnings report", f"{next_report[0]:%Y-%m-%d} ({next_report[1]})", "date",
+                          "vendor earnings calendar")
+        if not any(lbl.startswith("Past earnings-day moves") for lbl in existing_labels):
+            reactions = earnings_reactions(symbol, trade_date, events)
+            if reactions:
+                moves = [abs(m) for _, m in reactions]
+                sheet.add(f"Average absolute earnings-day move, last {len(moves)} reports",
+                          sum(moves) / len(moves), "pct", "daily closes around past report dates")
+                sheet.add(f"Largest absolute earnings-day move, last {len(moves)} reports", max(moves), "pct",
+                          "daily closes around past report dates")
+                sheet.add("Past earnings-day moves (newest first)",
+                          ", ".join(f"{d}: {m:+.1f}%" for d, m in reactions), "text",
+                          "daily closes around past report dates")
     except Exception as exc:  # noqa: BLE001
         sheet.gaps.append(f"earnings history ({type(exc).__name__})")
 

@@ -49,8 +49,15 @@ _STATEMENTS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
         ("Total Assets", ("Assets",)),
         ("Current Assets", ("AssetsCurrent",)),
         ("Cash and Equivalents", ("CashAndCashEquivalentsAtCarryingValue",)),
+        ("Marketable Securities", ("MarketableSecuritiesCurrent", "ShortTermInvestments")),
+        ("Accounts Receivable", ("AccountsReceivableNetCurrent", "ReceivablesNetCurrent")),
+        ("Inventory", ("InventoryNet", "InventoryFinishedGoods")),
         ("Total Liabilities", ("Liabilities",)),
         ("Current Liabilities", ("LiabilitiesCurrent",)),
+        ("Current Debt", ("DebtCurrent", "LongTermDebtCurrent", "ShortTermBorrowings", "CommercialPaper")),
+        ("Long-Term Debt", ("LongTermDebtNoncurrent", "LongTermDebt")),
+        ("Current Deferred Revenue", ("ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent")),
+        ("Non-Current Deferred Revenue", ("ContractWithCustomerLiabilityNoncurrent", "DeferredRevenueNoncurrent")),
         ("Stockholders Equity", ("StockholdersEquity",
                                  "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")),
     ],
@@ -59,9 +66,13 @@ _STATEMENTS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
                      "SalesRevenueNet")),
         ("Cost of Revenue", ("CostOfRevenue", "CostOfGoodsAndServicesSold")),
         ("Gross Profit", ("GrossProfit",)),
+        ("R&D Expense", ("ResearchAndDevelopmentExpense",)),
+        ("SG&A Expense", ("SellingGeneralAndAdministrativeExpense",)),
         ("Operating Income", ("OperatingIncomeLoss",)),
+        ("Interest Expense", ("InterestExpense", "InterestExpenseDebt")),
         ("Net Income", ("NetIncomeLoss",)),
         ("Diluted EPS", ("EarningsPerShareDiluted",)),
+        ("Diluted Shares", ("WeightedAverageNumberOfDilutedSharesOutstanding",)),
     ],
     "cashflow": [
         ("Operating Cash Flow", ("NetCashProvidedByUsedInOperatingActivities",
@@ -70,6 +81,9 @@ _STATEMENTS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
         ("Financing Cash Flow", ("NetCashProvidedByUsedInFinancingActivities",)),
         ("Capital Expenditure", ("PaymentsToAcquirePropertyPlantAndEquipment",
                                  "PaymentsToAcquireProductiveAssets")),
+        ("Stock-Based Compensation", ("ShareBasedCompensation",)),
+        ("Share Repurchases", ("PaymentsForRepurchaseOfCommonStock",)),
+        ("Dividends Paid", ("PaymentsOfDividendsCommonStock", "PaymentsOfDividends")),
     ],
 }
 
@@ -219,22 +233,55 @@ def _statement(kind: str, ticker: str, freq: str, as_of_date: str, title: str) -
         raise NoMarketDataError(ticker, ticker, f"no {freq} {title.lower()} filed by {as_of_date}")
     tagged = {label: line for label, line in lines.items() if line[0]}
     untagged = [label for label in lines if label not in tagged]
+    # Derive Free Cash Flow only when OCF and CapEx share an exact (end, index) period and unit.
+    if kind == "cashflow" and "Operating Cash Flow" in tagged and "Capital Expenditure" in tagged:
+        ocf_vals, ocf_unit = tagged["Operating Cash Flow"]
+        capex_vals, capex_unit = tagged["Capital Expenditure"]
+        if ocf_unit == capex_unit:
+            fcf_vals = {
+                key: ocf_vals[key] - abs(capex_vals[key])
+                for key in ocf_vals
+                if key in capex_vals
+                and chosen["Operating Cash Flow"].get(key[0]) == key[1]
+                and chosen["Capital Expenditure"].get(key[0]) == key[1]
+            }
+            if fcf_vals:
+                tagged["Free Cash Flow"] = (fcf_vals, ocf_unit)
+                chosen["Free Cash Flow"] = {end: idx for end, idx in fcf_vals}
+
+    q4_note = (
+        "# Note: quarterly SEC filings omit standalone Q4; use annual statements or the fact sheet for fiscal Q4.\n"
+        if quarterly and kind in ("income_statement", "cashflow")
+        else ""
+    )
     header = (
         f"# {title} for {ticker.upper()} ({freq}), USD in millions unless the column says otherwise\n"
         f"# SEC EDGAR facts filed on or before {as_of_date}, at the values filed then\n"
+        + q4_note
         + (f"# Not tagged by this filer: {', '.join(untagged)}\n" if untagged else "")
         + "\n"
     )
     # One row per period, so every figure sits beside its own date: across a
     # filer's whole history a row per line item ran to dozens of columns and was
     # read a column off (#1517).
-    rows = [",".join(["Period"] + [label if unit == "USD" else f"{label} ({unit})"
-                                   for label, (_, unit) in tagged.items()])]
+    def _col_header(label: str, unit: str) -> str:
+        if unit == "USD":
+            return label
+        if unit == "shares":
+            return f"{label} (millions)"
+        return f"{label} ({unit})"
+
+    rows = [",".join(["Period"] + [_col_header(label, unit) for label, (_, unit) in tagged.items()])]
     for end, index in periods:
         cells = []
         for label, (values, unit) in tagged.items():
             value = values.get((end, index)) if chosen[label].get(end) == index else None
-            cells.append("" if value is None else _millions(value) if unit == "USD" else f"{value:.2f}")
+            if value is None:
+                cells.append("")
+            elif unit in ("USD", "shares"):
+                cells.append(_millions(value))
+            else:
+                cells.append(f"{value:.2f}")
         rows.append(",".join([end + names[index]] + cells))
     return header + "\n".join(rows) + "\n"
 

@@ -51,6 +51,9 @@ def test_an_analyst_is_not_asked_for_a_trade_call_nothing_reads(name):
     ("tradingagents.agents.risk_mgmt.aggressive_debator", "create_aggressive_debator"),
     ("tradingagents.agents.risk_mgmt.conservative_debator", "create_conservative_debator"),
     ("tradingagents.agents.risk_mgmt.neutral_debator", "create_neutral_debator"),
+    ("tradingagents.agents.managers.research_manager", "create_research_manager"),
+    ("tradingagents.agents.trader.trader", "create_trader"),
+    ("tradingagents.agents.managers.portfolio_manager", "create_portfolio_manager"),
 ])
 def test_a_report_that_was_never_produced_says_so(module, factory):
     """`--analysts market` leaves three reports empty; presenting them as blank

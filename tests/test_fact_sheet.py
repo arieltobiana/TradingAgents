@@ -344,3 +344,259 @@ def test_citation_lists_are_read_and_a_citation_belongs_to_the_number_before_it(
     assert got["unsupported"] == []
     assert [v.split(" ")[0] for v in got["verified"]] == ["371.6%", "4.72x", f"{five['value']:.1f}%"]
     assert [p.split(" ")[0] for p in got["proposal"]] == ["55%", "58%"]
+
+
+def _edgar_submissions(rows: list[tuple[str, str, str, list[str]]]) -> dict:
+    return {
+        "cik": "0000320193",
+        "filings": {
+            "recent": {
+                "filingDate": [r[0] for r in rows],
+                "form": [r[1] for r in rows],
+                "primaryDocDescription": [r[2] for r in rows],
+                "items": [r[3] for r in rows],
+            },
+            "files": [],
+        },
+    }
+
+
+@pytest.mark.unit
+def test_sec_filings_uses_edgar_primary_with_dilution_and_skips_yahoo(monkeypatch):
+    yahoo_sec_accessed = False
+
+    class _NoYahooSec(_Ticker):
+        @property
+        def sec_filings(self):
+            nonlocal yahoo_sec_accessed
+            yahoo_sec_accessed = True
+            raise AssertionError("Yahoo sec_filings should not be called when EDGAR succeeds")
+
+    # 9 newer 8-Ks plus an older S-3 within 90 days, plus a future filing and an expired (>90d) filing.
+    rows = [
+        ("2026-09-28", "8-K", "Future filing", ["8.01"]),
+        *[
+            (f"2026-09-{20 - i:02d}", "8-K", f"Update {i}", ["8.01"])
+            for i in range(9)
+        ],
+        ("2026-07-15", "S-3ASR", "Automatic Shelf", []),
+        ("2026-05-01", "424B5", "Too old (>90d)", []),
+    ]
+    monkeypatch.setattr(yahoo_facts, "load_ohlcv", lambda *a, **k: _prices())
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda s: _NoYahooSec())
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-09-24")
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", lambda s: "0000320193")
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "get_submissions", lambda cik: _edgar_submissions(rows))
+
+    sheet = yahoo_facts.build_fact_sheet("SNDK", "2026-09-24")
+    by_label = _by_label(sheet)
+
+    assert not yahoo_sec_accessed
+    sec_fact = by_label["Recent SEC filings, last 90 days (newest first)"]
+    assert "SEC EDGAR submissions" in sec_fact["source"]
+    assert "2026-07-15 S-3ASR (Automatic Shelf)" in sec_fact["value"]
+    assert "Future filing" not in sec_fact["value"]
+    assert "2026-05-01" not in sec_fact["value"]
+    assert not any(g.startswith("recent SEC filings") for g in sheet["gaps"])
+
+
+@pytest.mark.unit
+def test_sec_filings_edgar_zero_material_filings_emits_explicit_none(monkeypatch):
+    rows = [
+        ("2026-09-10", "4", "Insider Form 4", []),
+        ("2026-01-15", "10-K", "Old Annual Report", []),
+    ]
+    monkeypatch.setattr(yahoo_facts, "load_ohlcv", lambda *a, **k: _prices())
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda s: _Ticker())
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-09-24")
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", lambda s: "0000320193")
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "get_submissions", lambda cik: _edgar_submissions(rows))
+
+    sheet = yahoo_facts.build_fact_sheet("SNDK", "2026-09-24")
+    by_label = _by_label(sheet)
+
+    sec_fact = by_label["Recent SEC filings, last 90 days (newest first)"]
+    assert sec_fact["value"] == yahoo_facts._NO_RECENT_SEC_FILINGS_VALUE
+    assert "SEC EDGAR submissions" in sec_fact["source"]
+    assert not any(g.startswith("recent SEC filings") for g in sheet["gaps"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("edgar_mode", ["no_cik", "outage"])
+def test_sec_filings_falls_back_to_yahoo_only_when_edgar_missing_or_down(monkeypatch, edgar_mode):
+    from datetime import date as _date
+
+    from tradingagents.dataflows.errors import VendorUnavailableError
+
+    class _YahooSecTicker(_Ticker):
+        sec_filings = [
+            {"date": _date(2026, 9, 10), "type": "F-3", "title": "Foreign Shelf Registration"},
+        ]
+
+    monkeypatch.setattr(yahoo_facts, "load_ohlcv", lambda *a, **k: _prices())
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda s: _YahooSecTicker())
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-09-24")
+    if edgar_mode == "no_cik":
+        monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", lambda s: None)
+    else:
+        def _boom(_sym):
+            raise VendorUnavailableError("EDGAR 503")
+
+        monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", _boom)
+
+    sheet = yahoo_facts.build_fact_sheet("BABA", "2026-09-24")
+    sec_fact = _by_label(sheet)["Recent SEC filings, last 90 days (newest first)"]
+    assert "2026-09-10 F-3 (Foreign Shelf Registration)" in sec_fact["value"]
+    assert "via Yahoo" in sec_fact["source"]
+    assert not any(g.startswith("recent SEC filings") for g in sheet["gaps"])
+
+
+@pytest.mark.unit
+def test_sec_filings_records_gap_and_omits_fact_when_both_edgar_and_yahoo_fail(monkeypatch):
+    from tradingagents.dataflows.errors import VendorUnavailableError
+
+    class _BrokenSecTicker(_Ticker):
+        @property
+        def sec_filings(self):
+            raise RuntimeError("yahoo secFilings 429")
+
+    def _edgar_down(_sym):
+        raise VendorUnavailableError("EDGAR down")
+
+    monkeypatch.setattr(yahoo_facts, "load_ohlcv", lambda *a, **k: _prices())
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda s: _BrokenSecTicker())
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-09-24")
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", _edgar_down)
+
+    sheet = yahoo_facts.build_fact_sheet("SNDK", "2026-09-24")
+
+    assert "Recent SEC filings, last 90 days (newest first)" not in _by_label(sheet)
+    assert any(g.startswith("recent SEC filings (EDGAR:") for g in sheet["gaps"])
+
+
+@pytest.mark.unit
+def test_info_is_fetched_once_on_happy_path_and_fresh_ticker_created_only_on_retry(monkeypatch):
+    from yfinance.exceptions import YFRateLimitError
+
+    from tradingagents.dataflows.vendors.yahoo import common as yahoo_common
+
+    monkeypatch.setattr(yahoo_facts, "load_ohlcv", lambda *a, **k: _prices())
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-09-24")
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", lambda s: "0000320193")
+    monkeypatch.setattr(
+        yahoo_facts.sec_edgar,
+        "get_submissions",
+        lambda cik: _edgar_submissions([("2026-09-01", "10-Q", "", [])]),
+    )
+    monkeypatch.setattr(yahoo_common.time, "sleep", lambda s: None)
+
+    # 1) Happy path: single yf.Ticker instance and single t.info access across all sections.
+    happy_tickers = []
+    happy_info_reads = 0
+
+    class _CountingTicker(_Ticker):
+        def __init__(self, symbol):
+            happy_tickers.append(self)
+
+        @property
+        def info(self):
+            nonlocal happy_info_reads
+            happy_info_reads += 1
+            return {
+                "currency": "USD",
+                "financialCurrency": "USD",
+                "marketCap": 120e9,
+                "forwardPE": 18.5,
+            }
+
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", _CountingTicker)
+    sheet = yahoo_facts.build_fact_sheet("SNDK", "2026-09-24")
+    by_label = _by_label(sheet)
+    assert len(happy_tickers) == 1
+    assert happy_info_reads == 1
+    assert by_label["Market cap"]["value"] == pytest.approx(120e9)
+    assert by_label["Forward P/E (next FY)"]["value"] == pytest.approx(18.5)
+
+    # 2) Rate-limited first attempt poisons Ticker #1; retry constructs fresh Ticker #2 and succeeds.
+    retry_tickers = []
+    retry_info_reads = 0
+
+    class _PoisoningTicker(_Ticker):
+        def __init__(self, symbol):
+            retry_tickers.append(self)
+            self._idx = len(retry_tickers)
+            self._info_tried = False
+
+        @property
+        def info(self):
+            nonlocal retry_info_reads
+            retry_info_reads += 1
+            if self._info_tried:
+                return {}  # poisoned cached empty dict if caller reused same Ticker
+            self._info_tried = True
+            if self._idx == 1:
+                raise YFRateLimitError()
+            return {
+                "currency": "USD",
+                "financialCurrency": "USD",
+                "marketCap": 99e9,
+                "forwardPE": 21.0,
+            }
+
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", _PoisoningTicker)
+    sheet_retry = yahoo_facts.build_fact_sheet("SNDK", "2026-09-24")
+    by_label_retry = _by_label(sheet_retry)
+    assert len(retry_tickers) == 2
+    assert retry_info_reads == 2  # 1 failed on Ticker #1 + 1 succeeded on Ticker #2 (NOT fetched again in valuation)
+    assert by_label_retry["Market cap"]["value"] == pytest.approx(99e9)
+    assert by_label_retry["Forward P/E (next FY)"]["value"] == pytest.approx(21.0)
+
+
+@pytest.mark.unit
+def test_valuation_and_consensus_errors_are_reported_as_gaps_never_swallowed(monkeypatch):
+    class _BrokenValuationTicker:
+        @property
+        def info(self):
+            raise RuntimeError("info 429")
+
+        @property
+        def analyst_price_targets(self):
+            raise RuntimeError("targets 429")
+
+        @property
+        def earnings_estimate(self):
+            raise RuntimeError("eps est 429")
+
+        @property
+        def revenue_estimate(self):
+            raise RuntimeError("rev est 429")
+
+        @property
+        def earnings_history(self):
+            raise RuntimeError("hist 429")
+
+        @property
+        def eps_revisions(self):
+            raise RuntimeError("rev 429")
+
+        @property
+        def recommendations_summary(self):
+            raise RuntimeError("recs 429")
+
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda s: _BrokenValuationTicker())
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-09-24")
+
+    sheet = yahoo_facts._Sheet()
+    yahoo_facts._valuation_and_consensus_facts(sheet, "SNDK", "2026-09-24")
+
+    for field in (
+        "info",
+        "analyst_price_targets",
+        "earnings_estimate",
+        "revenue_estimate",
+        "earnings_history",
+        "eps_revisions",
+        "recommendations_summary",
+    ):
+        assert any(g.startswith(f"valuation: {field} (") for g in sheet.gaps), (field, sheet.gaps)
+    assert len(sheet.gaps) == len(set(sheet.gaps))

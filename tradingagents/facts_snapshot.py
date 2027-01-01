@@ -20,13 +20,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
+import random
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +39,11 @@ from tradingagents.dataflows.symbols import normalize_symbol, safe_ticker_compon
 from tradingagents.dataflows.vendors.yahoo.facts import build_fact_sheet
 from tradingagents.default_config import DEFAULT_CONFIG
 
+logger = logging.getLogger(__name__)
+
 SCHEMA_VERSION = 1
+DEFAULT_DELAY_SECONDS = 0.6
+CACHE_GUARD_MAX_AGE_DAYS = 7
 
 # Conflicting stop-loss and 1%-NAV position-sizing fact labels stripped on
 # export so downstream execution systems remain the sole stop/sizing authority.
@@ -48,7 +55,11 @@ _STRIP_LABEL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b1%\s*NAV\b", re.IGNORECASE),
 )
 
-_DILUTION_FILING_RE = re.compile(r"\b(?:S-3ASR|S-3(?:/A)?|424B5|424B3)\b", re.IGNORECASE)
+_DILUTION_FILING_RE = re.compile(
+    r"\b(?:S-3ASR|S-3(?:/A)?|F-3ASR|F-3(?:/A)?|424B5|424B3)\b",
+    re.IGNORECASE,
+)
+_NO_FILINGS_RE = re.compile(r"^none(?:\b|$)", re.IGNORECASE)
 _EPS_REVISIONS_RE = re.compile(r"(\d+)\s+up\s*/\s*(\d+)\s+down", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
@@ -217,6 +228,8 @@ def _extract_sec_filings(facts: Sequence[dict[str, Any]]) -> tuple[list[str] | N
     raw = _as_str(fact.get("value"))
     if raw is None:
         return None, None
+    if _NO_FILINGS_RE.match(raw):
+        return [], False
     entries = _split_sec_filings(raw)
     if not entries:
         return None, None
@@ -286,7 +299,65 @@ def extract_summary(facts: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def snapshot_symbol(
+def _has_valuation_gap(gaps: Sequence[str]) -> bool:
+    return any(str(g).strip().lower().startswith("valuation") for g in gaps)
+
+
+def is_incomplete_snapshot(summary: dict[str, Any], gaps: Sequence[str]) -> bool:
+    """Whether a snapshot is missing core valuation (with a valuation gap) or SEC filings."""
+    core_valuation_missing = (
+        summary.get("forward_pe") is None
+        and summary.get("market_cap") is None
+        and summary.get("analyst_upside_pct") is None
+        and _has_valuation_gap(gaps)
+    )
+    sec_filings_missing = summary.get("has_recent_dilution_filing") is None
+    return bool(core_valuation_missing or sec_filings_missing)
+
+
+def _load_recent_complete_snapshot(
+    path: Path,
+    now: datetime,
+    *,
+    max_age_days: int = CACHE_GUARD_MAX_AGE_DAYS,
+) -> dict[str, Any] | None:
+    """Return existing JSON snapshot if it is complete and <= ``max_age_days`` old."""
+    if not path.exists():
+        return None
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(existing, dict) or not isinstance(existing.get("summary"), dict):
+        return None
+    if existing.get("incomplete"):
+        return None
+
+    existing_ts: datetime | None = None
+    raw_ts = existing.get("fetched_at")
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_ts.strip())
+            existing_ts = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            existing_ts = None
+    if existing_ts is None:
+        try:
+            existing_ts = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+        except OSError:
+            return None
+
+    if now - existing_ts > timedelta(days=max_age_days):
+        return None
+    return existing
+
+
+def _jittered_delay(base_delay: float) -> float:
+    """Return ``base_delay`` jittered uniformly within ±20%."""
+    return base_delay * random.uniform(0.8, 1.2)
+
+
+def _snapshot_symbol_with_status(
     symbol: str,
     trade_date: str,
     *,
@@ -294,8 +365,9 @@ def snapshot_symbol(
     no_options: bool = False,
     cache_dir: str | None = None,
     fetched_at: datetime | None = None,
-) -> tuple[Path, dict[str, Any]]:
-    """Build, sanitize, summarize, and atomically write one symbol's snapshot."""
+    force: bool = False,
+) -> tuple[Path, dict[str, Any], bool]:
+    """Build, sanitize, summarize, and atomically write (or preserve) one snapshot."""
     canonical = safe_ticker_component(normalize_symbol(symbol).upper())
     option_right = None if no_options else "call"
     if cache_dir is not None:
@@ -323,21 +395,61 @@ def snapshot_symbol(
     if not isinstance(raw_gaps, list):
         raise ValueError(f"build_fact_sheet returned non-list gaps for {canonical}")
 
+    gaps = [str(g) for g in raw_gaps]
     kept_facts, stripped_labels = filter_facts(sheet["facts"])
     summary = extract_summary(kept_facts)
+    incomplete = is_incomplete_snapshot(summary, gaps)
     ts = _utc_now(fetched_at)
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "symbol": canonical,
         "trade_date": trade_date,
         "fetched_at": ts.isoformat(),
+        "incomplete": incomplete,
         "facts": kept_facts,
-        "gaps": [str(g) for g in raw_gaps],
+        "gaps": gaps,
         "stripped_labels": stripped_labels,
         "summary": summary,
     }
     out_path = out_dir / f"{canonical}.json"
+    if incomplete and not force:
+        existing = _load_recent_complete_snapshot(out_path, ts)
+        if existing is not None:
+            existing_ts = existing.get("fetched_at") or "unknown time"
+            msg = (
+                f"{canonical}: new snapshot is incomplete "
+                f"(gaps={gaps!r}, has_recent_dilution_filing={summary.get('has_recent_dilution_filing')!r}); "
+                f"preserving existing complete snapshot from {existing_ts} at {out_path} "
+                f"(pass --force to overwrite)"
+            )
+            logger.warning(msg)
+            print(f"warning: {msg}", file=sys.stderr)
+            return out_path, payload, True
+
     _write_json_atomic(out_path, payload)
+    return out_path, payload, False
+
+
+def snapshot_symbol(
+    symbol: str,
+    trade_date: str,
+    *,
+    out_dir: Path,
+    no_options: bool = False,
+    cache_dir: str | None = None,
+    fetched_at: datetime | None = None,
+    force: bool = False,
+) -> tuple[Path, dict[str, Any]]:
+    """Build, sanitize, summarize, and atomically write one symbol's snapshot."""
+    out_path, payload, _ = _snapshot_symbol_with_status(
+        symbol,
+        trade_date,
+        out_dir=out_dir,
+        no_options=no_options,
+        cache_dir=cache_dir,
+        fetched_at=fetched_at,
+        force=force,
+    )
     return out_path, payload
 
 
@@ -377,12 +489,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="cache directory for OHLCV and options IV history (default: data_cache_dir)",
     )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=DEFAULT_DELAY_SECONDS,
+        help=(
+            "delay in seconds between tickers in multi-ticker batches, jittered ±20%% "
+            f"(default: {DEFAULT_DELAY_SECONDS}; 0 disables)"
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing complete snapshots even when the new snapshot is incomplete",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if not math.isfinite(args.delay) or args.delay < 0:
+        print(f"error: --delay must be a non-negative finite number, got {args.delay!r}", file=sys.stderr)
+        return 2
 
     try:
         trade_date = _validate_date(args.date) if args.date is not None else get_current_date()
@@ -410,15 +540,20 @@ def main(argv: list[str] | None = None) -> int:
 
     succeeded: list[str] = []
     failed: dict[str, str] = {}
+    incomplete_symbols: list[str] = []
+    preserved_symbols: list[str] = []
 
-    for symbol in symbols:
+    for idx, symbol in enumerate(symbols):
+        if idx > 0 and len(symbols) > 1 and args.delay > 0:
+            time.sleep(_jittered_delay(args.delay))
         try:
-            out_path, payload = snapshot_symbol(
+            out_path, payload, preserved = _snapshot_symbol_with_status(
                 symbol,
                 trade_date,
                 out_dir=out_dir,
                 no_options=args.no_options,
                 cache_dir=cache_dir,
+                force=args.force,
             )
         except Exception as exc:  # noqa: BLE001 — one ticker failure must not stop the batch
             err = f"{type(exc).__name__}: {exc}"
@@ -426,12 +561,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{symbol}: FAILED {err}", file=sys.stderr)
             continue
         succeeded.append(symbol)
+        if payload["incomplete"]:
+            incomplete_symbols.append(symbol)
+        if preserved:
+            preserved_symbols.append(symbol)
         n_facts = len(payload["facts"])
         n_stripped = len(payload["stripped_labels"])
         n_gaps = len(payload["gaps"])
-        print(
-            f"{symbol}: {n_facts} facts ({n_stripped} stripped, {n_gaps} gaps) -> {out_path}"
-        )
+        if preserved:
+            print(
+                f"{symbol}: {n_facts} facts ({n_stripped} stripped, {n_gaps} gaps, incomplete) "
+                f"-> preserved existing complete {out_path}"
+            )
+        elif payload["incomplete"]:
+            print(
+                f"{symbol}: {n_facts} facts ({n_stripped} stripped, {n_gaps} gaps, incomplete) -> {out_path}"
+            )
+        else:
+            print(
+                f"{symbol}: {n_facts} facts ({n_stripped} stripped, {n_gaps} gaps) -> {out_path}"
+            )
 
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -440,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
         "options_enabled": not args.no_options,
         "succeeded": succeeded,
         "failed": failed,
+        "incomplete": incomplete_symbols,
+        "preserved": preserved_symbols,
     }
     manifest_path = out_dir / "_manifest.json"
     _write_json_atomic(manifest_path, manifest)

@@ -30,6 +30,7 @@ import yfinance as yf
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.date_window import get_current_date
 from tradingagents.dataflows.symbols import normalize_symbol, resolve_benchmark
+from tradingagents.dataflows.vendors import sec_edgar
 from tradingagents.dataflows.vendors.yahoo.ohlcv import load_ohlcv, yf_retry
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,61 @@ class _Sheet:
         else:
             currency = "USD"
         self.facts.append(Fact(f"F{len(self.facts) + 1}", label, value, unit, source, currency))
+
+    def add_gap(self, message: str) -> None:
+        if message and message not in self.gaps:
+            self.gaps.append(message)
+
+
+class _SymbolContext:
+    """Per-symbol lazy ``yf.Ticker`` holder and once-fetched ``info`` cache.
+
+    Reuses a single ``yf.Ticker`` across sections on the happy path so ``t.info``
+    is fetched at most once per symbol. On any retry attempt (``attempt > 0``)
+    inside ``yf_retry``, constructs a fresh ``yf.Ticker`` so a rate-limited or
+    failed request never reads back a poisoned cached empty dict.
+    """
+
+    def __init__(self, canonical: str):
+        self.canonical = canonical
+        self._ticker: yf.Ticker | None = None
+        self._info_loaded = False
+        self._info: dict | None = None
+        self._info_error: Exception | None = None
+
+    def ticker(self) -> yf.Ticker:
+        if self._ticker is None:
+            self._ticker = yf.Ticker(self.canonical)
+        return self._ticker
+
+    def call(self, getter):
+        attempt = 0
+
+        def _invoke():
+            nonlocal attempt
+            current = attempt
+            attempt += 1
+            if current == 0:
+                t = self.ticker()
+            else:
+                t = yf.Ticker(self.canonical)
+                self._ticker = t
+            return getter(t)
+
+        return yf_retry(_invoke)
+
+    def get_info(self) -> dict | None:
+        if not self._info_loaded:
+            self._info_loaded = True
+            try:
+                raw = self.call(lambda t: getattr(t, "info", None))
+                self._info = raw if isinstance(raw, dict) else {}
+            except Exception as exc:  # noqa: BLE001
+                self._info_error = exc
+                self._info = None
+        if self._info_error is not None:
+            raise self._info_error
+        return self._info
 
 
 # ---------------------------------------------------------------- price facts
@@ -267,11 +323,18 @@ def _growth(sheet: _Sheet, name: str, s: pd.Series, src: str, yoy_rate: bool = T
     return out
 
 
-def _fundamental_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
+def _fundamental_facts(
+    sheet: _Sheet,
+    symbol: str,
+    trade_date: str,
+    *,
+    ctx: _SymbolContext | None = None,
+    info: dict | None = None,
+) -> None:
     canonical = normalize_symbol(symbol)
-    t = yf.Ticker(canonical)
+    local_ctx = ctx or _SymbolContext(canonical)
     try:
-        info_meta = yf_retry(lambda: t.info) or {}
+        info_meta = (info if info is not None else local_ctx.get_info()) or {}
         sheet.currency = info_meta.get("financialCurrency") or "USD"
         quote_ccy = info_meta.get("currency")
         if quote_ccy:
@@ -279,22 +342,22 @@ def _fundamental_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
             # Backfill true quote currency onto earlier price rows for non-US tickers (.L, .T, .DE, etc.).
             if quote_ccy != "USD":
                 sheet.facts = [
-                    Fact(f.id, f.label, f.value, f.unit, f.source, quote_ccy) if f.unit == "price" else f
+                    replace(f, currency=quote_ccy) if f.unit == "price" else f
                     for f in sheet.facts
                 ]
     except Exception:  # noqa: BLE001 — unknown currency is stated, not assumed away
         sheet.currency = "unknown-currency"
     try:
-        annual = yf_retry(lambda: t.income_stmt)
+        annual = local_ctx.call(lambda t: t.income_stmt)
         fy_ends = {pd.Timestamp(c).normalize() for c in annual.columns} if annual is not None else set()
     except Exception:  # noqa: BLE001 — without it every quarter takes the longer lag
         fy_ends = None
     non_us = "." in canonical
     lag_args = (fy_ends if fy_ends is not None else _AllQuarters(), non_us)
 
-    inc = _published(yf_retry(lambda: t.quarterly_income_stmt), trade_date, *lag_args)
-    bal = _published(yf_retry(lambda: t.quarterly_balance_sheet), trade_date, *lag_args)
-    cf = _published(yf_retry(lambda: t.quarterly_cashflow), trade_date, *lag_args)
+    inc = _published(local_ctx.call(lambda t: t.quarterly_income_stmt), trade_date, *lag_args)
+    bal = _published(local_ctx.call(lambda t: t.quarterly_balance_sheet), trade_date, *lag_args)
+    cf = _published(local_ctx.call(lambda t: t.quarterly_cashflow), trade_date, *lag_args)
     if inc.empty:
         sheet.gaps.append("quarterly income statement")
         return
@@ -417,8 +480,15 @@ class _AllQuarters(set):
         return True
 
 
-def _insider_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
-    data = yf_retry(lambda: yf.Ticker(normalize_symbol(symbol)).insider_transactions)
+def _insider_facts(
+    sheet: _Sheet,
+    symbol: str,
+    trade_date: str,
+    *,
+    ctx: _SymbolContext | None = None,
+) -> None:
+    local_ctx = ctx or _SymbolContext(normalize_symbol(symbol))
+    data = local_ctx.call(lambda t: t.insider_transactions)
     if data is None or data.empty or "Start Date" not in data:
         sheet.gaps.append("insider transactions")
         return
@@ -451,34 +521,42 @@ def _insider_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
     sheet.currency = currency
 
 
-def _calendar_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
+def _calendar_facts(
+    sheet: _Sheet,
+    symbol: str,
+    trade_date: str,
+    *,
+    ctx: _SymbolContext | None = None,
+) -> None:
     """Next earnings date (live-only) and historical earnings-day reactions (point-in-time safe)."""
     canonical = normalize_symbol(symbol)
-    t = yf.Ticker(canonical)
+    local_ctx = ctx or _SymbolContext(canonical)
     live = trade_date >= get_current_date()
     today = date.fromisoformat(trade_date)
 
     events: list[tuple[pd.Timestamp, str]] = []
     non_us = "." in canonical
     try:
-        getter = getattr(t, "get_earnings_dates", None)
-        if callable(getter):
-            frame = yf_retry(lambda: getter(limit=_EARNINGS_HISTORY + 4))
-            if frame is not None and not getattr(frame, "empty", True):
-                for ts in frame.index:
-                    ts = pd.Timestamp(ts)
-                    local = ts.tz_convert(_NY) if ts.tzinfo else ts
-                    if non_us:
-                        # US Eastern hours do not classify foreign-exchange sessions.
-                        when = "time not confirmed"
-                    else:
-                        minutes = local.hour * 60 + local.minute
-                        when = (
-                            "before open" if minutes < 9 * 60 + 30
-                            else "after close" if minutes >= 16 * 60
-                            else "time not confirmed"
-                        )
-                    events.append((local, when))
+        def _fetch_earnings_dates(t):
+            getter = getattr(t, "get_earnings_dates", None)
+            return getter(limit=_EARNINGS_HISTORY + 4) if callable(getter) else None
+
+        frame = local_ctx.call(_fetch_earnings_dates)
+        if frame is not None and not getattr(frame, "empty", True):
+            for ts in frame.index:
+                ts = pd.Timestamp(ts)
+                local = ts.tz_convert(_NY) if ts.tzinfo else ts
+                if non_us:
+                    # US Eastern hours do not classify foreign-exchange sessions.
+                    when = "time not confirmed"
+                else:
+                    minutes = local.hour * 60 + local.minute
+                    when = (
+                        "before open" if minutes < 9 * 60 + 30
+                        else "after close" if minutes >= 16 * 60
+                        else "time not confirmed"
+                    )
+                events.append((local, when))
     except Exception:  # noqa: BLE001 — fall back to calendar below
         events = []
 
@@ -496,7 +574,7 @@ def _calendar_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
             added_next = True
 
     if live and not added_next:
-        cal = yf_retry(lambda: getattr(t, "calendar", None)) or {}
+        cal = local_ctx.call(lambda t: getattr(t, "calendar", None)) or {}
         dates = cal.get("Earnings Date") or [] if isinstance(cal, dict) else []
         if dates:
             sheet.add("Next scheduled earnings date", str(dates[0]), "date", "vendor calendar (live)")
@@ -611,20 +689,27 @@ def _benchmark_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
             sheet.add(f"Relative performance vs {benchmark}, last {n} sessions", s_ret - b_ret, "pct", src)
 
 
-def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
+def _valuation_and_consensus_facts(
+    sheet: _Sheet,
+    symbol: str,
+    trade_date: str,
+    *,
+    ctx: _SymbolContext | None = None,
+    info: dict | None = None,
+) -> None:
     """Live-only valuation multiples, analyst targets, consensus estimates, surprises, and revisions."""
     if trade_date < get_current_date():
         return
     canonical = normalize_symbol(symbol)
-    t = yf.Ticker(canonical)
+    local_ctx = ctx or _SymbolContext(canonical)
     saved_currency = sheet.currency
     latest_close = next((float(f.value) for f in sheet.facts if f.label == "Latest close" and isinstance(f.value, (int, float))), None)
 
-    # 1) Valuation multiples & short interest from Ticker.info
+    # 1) Valuation multiples & short interest from Ticker.info (reuses cached info when available)
     try:
-        info = yf_retry(lambda: getattr(t, "info", None)) or {}
-        if isinstance(info, dict) and info:
-            quote = info.get("currency")
+        resolved_info = info if info is not None else local_ctx.get_info()
+        if isinstance(resolved_info, dict) and any(v is not None for v in resolved_info.values()):
+            quote = resolved_info.get("currency")
             main_ccy = _MAIN_UNIT.get(quote, quote) if quote else "unknown-currency"
             if quote:
                 sheet.quote_currency = quote
@@ -634,11 +719,11 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                 ]
             src = "Yahoo quote overview (live)"
             sheet.currency = main_ccy
-            sheet.add("Market cap", info.get("marketCap"), "money", src)
-            sheet.add("Enterprise value", info.get("enterpriseValue"), "money", src)
+            sheet.add("Market cap", resolved_info.get("marketCap"), "money", src)
+            sheet.add("Enterprise value", resolved_info.get("enterpriseValue"), "money", src)
             sheet.currency = saved_currency
-            bvps = info.get("bookValue")
-            pb_val = info.get("priceToBook")
+            bvps = resolved_info.get("bookValue")
+            pb_val = resolved_info.get("priceToBook")
             if not (isinstance(bvps, (int, float)) and math.isfinite(bvps) and bvps > 0):
                 if (
                     latest_close
@@ -658,23 +743,27 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                 ("Enterprise value / EBITDA", "enterpriseToEbitda", True),
                 ("Price / book", "priceToBook", True),
             ):
-                val = info.get(key)
+                val = resolved_info.get(key)
                 if isinstance(val, (int, float)) and math.isfinite(val):
                     if require_pos and val <= 0:
                         continue
                     sheet.add(label, val, "x", src)
-            short_pct = info.get("shortPercentOfFloat")
+            short_pct = resolved_info.get("shortPercentOfFloat")
             if isinstance(short_pct, (int, float)) and math.isfinite(short_pct):
                 sheet.add("Short interest (% of float)", short_pct * 100, "pct", src)
-            beta = info.get("beta")
+            beta = resolved_info.get("beta")
             if isinstance(beta, (int, float)) and math.isfinite(beta):
                 sheet.add("Beta", beta, "level", src)
-    except Exception:  # noqa: BLE001
+        else:
+            sheet.add_gap("valuation: info (empty)")
+    except Exception as exc:  # noqa: BLE001
         sheet.currency = saved_currency
+        logger.warning("fact sheet: valuation info unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: info ({type(exc).__name__})")
 
     # 2) Analyst price targets
     try:
-        targets = yf_retry(lambda: getattr(t, "analyst_price_targets", None))
+        targets = local_ctx.call(lambda t: getattr(t, "analyst_price_targets", None))
         if isinstance(targets, dict) and targets:
             src = "Yahoo analyst consensus (live)"
             mean = targets.get("mean")
@@ -690,13 +779,14 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
             ):
                 p = "$" if sheet.quote_currency == "USD" else f"{sheet.quote_currency} "
                 sheet.add("Analyst price target range (low-high)", f"{p}{low:,.2f}-{p}{high:,.2f}", "text", src)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fact sheet: analyst_price_targets unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: analyst_price_targets ({type(exc).__name__})")
 
     # 3) Consensus EPS & revenue estimates (current quarter, current FY, next FY)
     saved_qccy = sheet.quote_currency
     try:
-        eps_est = yf_retry(lambda: getattr(t, "earnings_estimate", None))
+        eps_est = local_ctx.call(lambda t: getattr(t, "earnings_estimate", None))
         if isinstance(eps_est, pd.DataFrame) and not eps_est.empty:
             src = "Yahoo analyst consensus (live)"
             for period, plabel in (
@@ -729,11 +819,13 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                         and float(avg) > 0
                     ):
                         sheet.add(f"Consensus EPS growth (year over year), {plabel}", float(growth) * 100, "pct", src)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         sheet.quote_currency = saved_qccy
+        logger.warning("fact sheet: earnings_estimate unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: earnings_estimate ({type(exc).__name__})")
 
     try:
-        rev_est = yf_retry(lambda: getattr(t, "revenue_estimate", None))
+        rev_est = local_ctx.call(lambda t: getattr(t, "revenue_estimate", None))
         if isinstance(rev_est, pd.DataFrame) and not rev_est.empty:
             src = "Yahoo analyst consensus (live)"
             latest_q_rev = next(
@@ -776,12 +868,14 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                             )
                     if pd.notna(growth):
                         sheet.add(f"Consensus revenue growth (year over year), {plabel}", float(growth) * 100, "pct", src)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         sheet.currency = saved_currency
+        logger.warning("fact sheet: revenue_estimate unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: revenue_estimate ({type(exc).__name__})")
 
     # 4) Quarterly EPS surprise history
     try:
-        hist = yf_retry(lambda: getattr(t, "earnings_history", None))
+        hist = local_ctx.call(lambda t: getattr(t, "earnings_history", None))
         if isinstance(hist, pd.DataFrame) and not hist.empty and "surprisePercent" in hist.columns:
             src = "Yahoo earnings history (live)"
             recent = hist.dropna(subset=["surprisePercent"]).tail(4)
@@ -796,12 +890,13 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                     entries.append(f"{qdate}: {sp:+.1f}%")
                 sheet.add(f"Quarterly EPS surprises (last {len(entries)}, newest first)", ", ".join(entries), "text", src)
                 sheet.add(f"EPS beat count, last {len(entries)} quarters", f"{beats}/{len(entries)}", "text", src)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fact sheet: earnings_history unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: earnings_history ({type(exc).__name__})")
 
     # 5) EPS estimate revisions & recommendations summary
     try:
-        rev = yf_retry(lambda: getattr(t, "eps_revisions", None))
+        rev = local_ctx.call(lambda t: getattr(t, "eps_revisions", None))
         if isinstance(rev, pd.DataFrame) and not rev.empty:
             src = "Yahoo analyst consensus (live)"
             cols = {str(c).lower(): c for c in rev.columns}
@@ -812,11 +907,12 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                         up30, dn30 = rev.loc[period, up30_col], rev.loc[period, dn30_col]
                         if pd.notna(up30) and pd.notna(dn30):
                             sheet.add(f"EPS revisions ({plabel}, last 30 days)", f"{int(up30)} up / {int(dn30)} down", "text", src)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fact sheet: eps_revisions unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: eps_revisions ({type(exc).__name__})")
 
     try:
-        recs = yf_retry(lambda: getattr(t, "recommendations_summary", None))
+        recs = local_ctx.call(lambda t: getattr(t, "recommendations_summary", None))
         if isinstance(recs, pd.DataFrame) and not recs.empty and "period" in recs.columns:
             cur_rec = recs[recs["period"] == "0m"]
             if not cur_rec.empty:
@@ -834,33 +930,164 @@ def _valuation_and_consensus_facts(sheet: _Sheet, symbol: str, trade_date: str) 
                 ]
                 if parts:
                     sheet.add("Wall Street analyst ratings (current month)", ", ".join(parts), "text", "Yahoo analyst consensus (live)")
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fact sheet: recommendations_summary unavailable for %s: %s", symbol, exc)
+        sheet.add_gap(f"valuation: recommendations_summary ({type(exc).__name__})")
 
     sheet.currency = saved_currency
 
 
+_SEC_DILUTION_FORMS = frozenset({
+    "S-3", "S-3ASR", "S-3/A",
+    "F-3", "F-3ASR", "F-3/A",
+    "424B5", "424B3",
+})
 _SEC_MATERIAL_FORMS = frozenset({
     "8-K", "8-K/A", "PRE 14A", "DEF 14A", "DEFA14A",
-    "S-3", "S-3ASR", "S-3/A", "424B5", "424B3",
-    "10-Q", "10-Q/A", "10-K", "10-K/A", "20-F", "6-K",
+    "S-3", "S-3ASR", "S-3/A", "F-3", "F-3ASR", "F-3/A",
+    "424B5", "424B3",
+    "10-Q", "10-Q/A", "10-K", "10-K/A", "20-F", "20-F/A", "40-F", "6-K",
     "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "S-8",
 })
 _NOTABLE_EXHIBITS = ("EX-1.1", "EX-5.1", "EX-10.1", "EX-10.2", "EX-99.1")
+_NO_RECENT_SEC_FILINGS_VALUE = "None (no material filings)"
 
 
-def _sec_filing_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
-    """Point-in-time recent SEC filings index (90-day lookback through trade_date)."""
-    canonical = normalize_symbol(symbol)
-    if "." in canonical:
-        return
-    t = yf.Ticker(canonical)
-    raw = yf_retry(lambda: getattr(t, "sec_filings", None))
+def _select_sec_filing_entries(
+    matched: list[tuple[date, str, str]],
+    limit: int = 8,
+) -> tuple[list[str], bool]:
+    """Sort newest-first, deduplicate, and cap while never dropping dilution forms."""
+    matched_sorted = sorted(matched, key=lambda x: x[0], reverse=True)
+    deduped: list[tuple[date, str, str]] = []
+    seen: set[str] = set()
+    for item in matched_sorted:
+        if item[2] not in seen:
+            seen.add(item[2])
+            deduped.append(item)
+
+    has_dilution = any(form in _SEC_DILUTION_FORMS for _, form, _ in deduped)
+    if len(deduped) <= limit:
+        return [entry for _, _, entry in deduped], has_dilution
+
+    dilutions = [item for item in deduped if item[1] in _SEC_DILUTION_FORMS]
+    non_dilutions = [item for item in deduped if item[1] not in _SEC_DILUTION_FORMS]
+    keep_non_dilution = max(0, limit - len(dilutions))
+    chosen = sorted(dilutions + non_dilutions[:keep_non_dilution], key=lambda x: x[0], reverse=True)
+    return [entry for _, _, entry in chosen], has_dilution
+
+
+def _collect_edgar_filing_rows(
+    block: dict,
+    as_of: date,
+    cutoff: date,
+    matched: list[tuple[date, str, str]],
+) -> date | None:
+    """Extract material filings in ``[cutoff, as_of]`` from an EDGAR submissions block."""
+    forms = block.get("form") or []
+    dates = block.get("filingDate") or []
+    descs = block.get("primaryDocDescription") or []
+    items_col = block.get("items") or []
+    if not isinstance(forms, list) or not isinstance(dates, list):
+        return None
+    earliest: date | None = None
+    for idx in range(min(len(forms), len(dates))):
+        raw_date = dates[idx]
+        if not isinstance(raw_date, str):
+            continue
+        try:
+            f_date = date.fromisoformat(raw_date[:10])
+        except ValueError:
+            continue
+        if earliest is None or f_date < earliest:
+            earliest = f_date
+        if f_date > as_of or f_date < cutoff:
+            continue
+        form = str(forms[idx] or "").strip().upper()
+        if form not in _SEC_MATERIAL_FORMS:
+            continue
+        desc = str(descs[idx] or "").strip() if isinstance(descs, list) and idx < len(descs) else ""
+        if desc.upper() in ("", form, f"FORM {form}"):
+            desc = ""
+        else:
+            desc = desc.replace("(", "[").replace(")", "]").replace(";", ",")
+        raw_items = items_col[idx] if isinstance(items_col, list) and idx < len(items_col) else None
+        item_codes: list[str] = []
+        if isinstance(raw_items, list):
+            item_codes = [str(x).strip() for x in raw_items if str(x).strip()]
+        elif isinstance(raw_items, str) and raw_items.strip():
+            item_codes = [x.strip() for x in raw_items.split(",") if x.strip()]
+        detail_parts = []
+        if desc:
+            detail_parts.append(desc)
+        if item_codes:
+            detail_parts.append(f"items: {', '.join(item_codes[:4])}")
+        detail = "; ".join(detail_parts)
+        entry = f"{f_date:%Y-%m-%d} {form} ({detail})" if detail else f"{f_date:%Y-%m-%d} {form}"
+        matched.append((f_date, form, entry))
+    return earliest
+
+
+def _fetch_edgar_recent_filings(
+    symbol: str,
+    as_of: date,
+    cutoff: date,
+) -> dict | None:
+    """Fetch 90-day material filings directly from SEC EDGAR submissions JSON.
+
+    Returns ``{"recent_sec_filings": list[str], "has_recent_dilution_filing": bool}``
+    when EDGAR resolves a CIK and returns valid submissions data, or ``None`` when
+    the symbol has no SEC CIK. Raises on EDGAR transport/payload errors so the
+    caller can fall back to Yahoo ``sec_filings``.
+    """
+    cik = sec_edgar.cik_for(symbol)
+    if not cik:
+        return None
+    payload = sec_edgar.get_submissions(cik)
+    filings = payload.get("filings") if isinstance(payload, dict) else None
+    recent = filings.get("recent") if isinstance(filings, dict) else None
+    if not isinstance(recent, dict) or "form" not in recent or "filingDate" not in recent:
+        raise ValueError("SEC EDGAR submissions response missing filings.recent")
+
+    matched: list[tuple[date, str, str]] = []
+    earliest_seen = _collect_edgar_filing_rows(recent, as_of, cutoff, matched)
+
+    archive_files = filings.get("files") if isinstance(filings, dict) else None
+    if isinstance(archive_files, list) and (earliest_seen is None or earliest_seen > cutoff):
+        for meta in archive_files:
+            if not isinstance(meta, dict):
+                continue
+            name = str(meta.get("name") or "").strip()
+            if not name or "/" in name or "\\" in name or ".." in name:
+                continue
+            try:
+                f_from = date.fromisoformat(str(meta.get("filingFrom", ""))[:10])
+                f_to = date.fromisoformat(str(meta.get("filingTo", ""))[:10])
+            except ValueError:
+                continue
+            if f_from <= as_of and f_to >= cutoff:
+                archive = sec_edgar.get_submissions_file(name)
+                if isinstance(archive, dict):
+                    _collect_edgar_filing_rows(archive, as_of, cutoff, matched)
+
+    entries, has_dilution = _select_sec_filing_entries(matched)
+    return {
+        "recent_sec_filings": entries,
+        "has_recent_dilution_filing": has_dilution,
+    }
+
+
+def _fetch_yahoo_recent_filings(
+    ctx: _SymbolContext,
+    as_of: date,
+    cutoff: date,
+) -> dict | None:
+    """Fallback 90-day SEC filings lookup via Yahoo ``Ticker.sec_filings``."""
+    raw = ctx.call(lambda t: getattr(t, "sec_filings", None))
     if not isinstance(raw, list) or not raw:
-        return
-    as_of = date.fromisoformat(trade_date)
-    cutoff = date.fromordinal(as_of.toordinal() - 90)
-    matched: list[tuple[date, str]] = []
+        return None
+    matched: list[tuple[date, str, str]] = []
+    valid_records = 0
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -872,6 +1099,7 @@ def _sec_filing_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
                 continue
         elif not isinstance(f_date, date):
             continue
+        valid_records += 1
         if f_date > as_of or f_date < cutoff:
             continue
         form = str(item.get("type") or "").strip().upper()
@@ -884,24 +1112,72 @@ def _sec_filing_facts(sheet: _Sheet, symbol: str, trade_date: str) -> None:
         if notable:
             detail = f"{title}; exhibits: {', '.join(notable)}" if title else f"exhibits: {', '.join(notable)}"
         entry = f"{f_date:%Y-%m-%d} {form} ({detail})" if detail else f"{f_date:%Y-%m-%d} {form}"
-        matched.append((f_date, entry))
-    if not matched:
+        matched.append((f_date, form, entry))
+    if valid_records == 0:
+        return None
+    entries, has_dilution = _select_sec_filing_entries(matched)
+    return {
+        "recent_sec_filings": entries,
+        "has_recent_dilution_filing": has_dilution,
+    }
+
+
+def _sec_filing_facts(
+    sheet: _Sheet,
+    symbol: str,
+    trade_date: str,
+    *,
+    ctx: _SymbolContext | None = None,
+) -> None:
+    """Point-in-time recent SEC filings index (90-day lookback through trade_date).
+
+    Uses SEC EDGAR submissions JSON directly as the primary source and falls
+    back to Yahoo ``sec_filings`` only if EDGAR has no CIK or fails. If both
+    fail, appends an explicit gap and omits the filing fact so downstream
+    consumers see ``has_recent_dilution_filing: None``.
+    """
+    canonical = normalize_symbol(symbol)
+    if "." in canonical:
         return
-    matched.sort(key=lambda x: x[0], reverse=True)
-    # Deduplicate identical entries while keeping newest-first order, capped at 8.
-    seen: set[str] = set()
-    entries: list[str] = []
-    for _, entry in matched:
-        if entry not in seen:
-            seen.add(entry)
-            entries.append(entry)
-        if len(entries) >= 8:
-            break
+    as_of = date.fromisoformat(trade_date)
+    cutoff = date.fromordinal(as_of.toordinal() - 90)
+
+    edgar_reason: str | None = None
+    result: dict | None = None
+    source: str | None = None
+
+    try:
+        result = _fetch_edgar_recent_filings(canonical, as_of, cutoff)
+        if result is not None:
+            source = f"SEC EDGAR submissions through {trade_date}"
+        else:
+            edgar_reason = "no CIK"
+    except Exception as exc:  # noqa: BLE001 — fall back to Yahoo sec_filings
+        edgar_reason = type(exc).__name__
+        logger.warning("fact sheet: SEC EDGAR filings unavailable for %s: %s", canonical, exc)
+
+    if result is None:
+        local_ctx = ctx or _SymbolContext(canonical)
+        yahoo_reason = "empty"
+        try:
+            result = _fetch_yahoo_recent_filings(local_ctx, as_of, cutoff)
+            if result is not None:
+                source = f"SEC filing index via Yahoo through {trade_date}"
+        except Exception as exc:  # noqa: BLE001
+            yahoo_reason = type(exc).__name__
+            logger.warning("fact sheet: Yahoo sec_filings unavailable for %s: %s", canonical, exc)
+
+        if result is None:
+            sheet.add_gap(f"recent SEC filings (EDGAR: {edgar_reason}; Yahoo: {yahoo_reason})")
+            return
+
+    entries = result["recent_sec_filings"]
+    value = "; ".join(entries) if entries else _NO_RECENT_SEC_FILINGS_VALUE
     sheet.add(
         "Recent SEC filings, last 90 days (newest first)",
-        "; ".join(entries),
+        value,
         "text",
-        f"SEC filing index via Yahoo through {trade_date}",
+        source,
     )
 
 
@@ -915,15 +1191,16 @@ def build_fact_sheet(symbol: str, trade_date: str, asset_type: str = "stock",
     volatility and event facts plus a table of candidate contracts on that side.
     """
     sheet = _Sheet()
+    ctx = _SymbolContext(normalize_symbol(symbol))
     sections = [("price", lambda s, sym, d: _price_facts(s, sym, d, asset_type))]
     if asset_type == "stock":
         sections += [
-            ("fundamentals", _fundamental_facts),
-            ("insiders", _insider_facts),
-            ("sec_filings", _sec_filing_facts),
-            ("calendar", _calendar_facts),
+            ("fundamentals", lambda s, sym, d: _fundamental_facts(s, sym, d, ctx=ctx)),
+            ("insiders", lambda s, sym, d: _insider_facts(s, sym, d, ctx=ctx)),
+            ("sec_filings", lambda s, sym, d: _sec_filing_facts(s, sym, d, ctx=ctx)),
+            ("calendar", lambda s, sym, d: _calendar_facts(s, sym, d, ctx=ctx)),
             ("benchmark", _benchmark_facts),
-            ("valuation", _valuation_and_consensus_facts),
+            ("valuation", lambda s, sym, d: _valuation_and_consensus_facts(s, sym, d, ctx=ctx)),
         ]
     if option_right and asset_type == "stock":
         from tradingagents.dataflows.vendors.options import option_facts
@@ -935,5 +1212,5 @@ def build_fact_sheet(symbol: str, trade_date: str, asset_type: str = "stock",
             fn(sheet, symbol, trade_date)
         except Exception as exc:  # noqa: BLE001 — a missing section is a gap, not a failed run
             logger.warning("fact sheet: %s unavailable for %s: %s", name, symbol, exc)
-            sheet.gaps.append(f"{name} ({type(exc).__name__})")
+            sheet.add_gap(f"{name} ({type(exc).__name__})")
     return {"facts": [asdict(f) for f in sheet.facts], "gaps": sheet.gaps}

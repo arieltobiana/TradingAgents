@@ -355,3 +355,56 @@ def test_a_figure_under_a_million_is_not_printed_as_zero(monkeypatch):
                         lambda url: TICKER_MAP if "company_tickers" in url else facts)
 
     assert _table(sec_edgar.get_income_statement("AAPL", "annual", "2026-03-01"))[1]["Revenue"] == ["-0.0250", "0.303"]
+
+
+@pytest.mark.unit
+def test_get_submissions_fetches_zero_padded_url_and_caches(tmp_path, monkeypatch):
+    seen_urls: list[str] = []
+    sample = {"cik": "0000320193", "filings": {"recent": {"form": ["10-Q"], "filingDate": ["2026-11-01"]}}}
+
+    def fake_fetch(url: str) -> dict:
+        seen_urls.append(url)
+        return sample
+
+    monkeypatch.setattr(sec_edgar, "_fetch_json", fake_fetch)
+
+    first = sec_edgar.get_submissions("320193")
+    second = sec_edgar.get_submissions("0000320193")
+
+    assert first == sample and second == sample
+    assert seen_urls == ["https://data.sec.gov/submissions/CIK0000320193.json"]
+    assert (tmp_path / "sec_edgar" / "submissions-CIK0000320193.json").exists()
+
+
+@pytest.mark.unit
+def test_get_submissions_file_rejects_path_traversal():
+    with pytest.raises(ValueError, match="invalid SEC EDGAR submissions archive"):
+        sec_edgar.get_submissions_file("../escape.json")
+    with pytest.raises(ValueError, match="invalid SEC EDGAR submissions archive"):
+        sec_edgar.get_submissions_file("sub/CIK0000320193-submissions-001.json")
+
+
+@pytest.mark.unit
+def test_throttle_enforces_fair_access_interval(monkeypatch):
+    clock = [100.0]
+    sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(sec_edgar, "_last_request_at", None)
+    monkeypatch.setattr(sec_edgar.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(sec_edgar.time, "sleep", fake_sleep)
+
+    sec_edgar._throttle()  # first call never sleeps
+    clock[0] += 0.02       # 20ms later -> must sleep remaining ~0.10s
+    sec_edgar._throttle()
+    clock[0] += 0.50       # well past interval -> no sleep
+    sec_edgar._throttle()
+
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(sec_edgar._MIN_REQUEST_INTERVAL_SECONDS - 0.02, abs=1e-6)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -507,3 +507,305 @@ def test_end_to_end_alignment_with_real_build_fact_sheet_offline(monkeypatch, tm
     assert s["short_interest_pct"] == pytest.approx(4.5)
     assert s["quote_currency"] == "USD"
     assert s["financial_currency"] == "USD"
+    assert payload["incomplete"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("sec_text", "expected_filings", "expected_dilution"),
+    [
+        ("2026-12-01 F-3 (Foreign Shelf)", ["2026-12-01 F-3 (Foreign Shelf)"], True),
+        ("2026-12-01 F-3ASR (Auto Foreign Shelf)", ["2026-12-01 F-3ASR (Auto Foreign Shelf)"], True),
+        ("2026-12-01 F-3/A (Amendment)", ["2026-12-01 F-3/A (Amendment)"], True),
+        ("None (no material filings)", [], False),
+        ("None", [], False),
+    ],
+)
+def test_extract_summary_f3_dilution_and_explicit_none_filings(sec_text, expected_filings, expected_dilution):
+    facts = [_fact("F1", "Recent SEC filings, last 90 days (newest first)", sec_text, "text")]
+    summary = facts_snapshot.extract_summary(facts)
+    assert summary["recent_sec_filings"] == expected_filings
+    assert summary["has_recent_dilution_filing"] is expected_dilution
+
+
+@pytest.mark.unit
+def test_incomplete_flag_for_valuation_gap_and_missing_sec_filings():
+    # Complete snapshot -> False
+    complete_summary = {
+        "forward_pe": 20.0,
+        "market_cap": 50e9,
+        "analyst_upside_pct": 12.0,
+        "has_recent_dilution_filing": False,
+    }
+    assert facts_snapshot.is_incomplete_snapshot(complete_summary, []) is False
+
+    # Historical run: valuation absent WITHOUT valuation gap + SEC filings present -> False
+    historical_summary = {
+        "forward_pe": None,
+        "market_cap": None,
+        "analyst_upside_pct": None,
+        "has_recent_dilution_filing": False,
+    }
+    assert facts_snapshot.is_incomplete_snapshot(historical_summary, ["insider transactions"]) is False
+
+    # Valuation failed: all three core valuation metrics None AND valuation gap -> True
+    assert facts_snapshot.is_incomplete_snapshot(
+        historical_summary,
+        ["valuation: info (VendorUnavailableError)"],
+    ) is True
+
+    # Partial valuation (market_cap present) with a secondary valuation gap -> False
+    partial_val = {
+        "forward_pe": None,
+        "market_cap": 10e9,
+        "analyst_upside_pct": None,
+        "has_recent_dilution_filing": False,
+    }
+    assert facts_snapshot.is_incomplete_snapshot(
+        partial_val,
+        ["valuation: analyst_price_targets (VendorUnavailableError)"],
+    ) is False
+
+    # SEC filings failed (has_recent_dilution_filing is None) even when valuation present -> True
+    missing_sec = {
+        "forward_pe": 20.0,
+        "market_cap": 50e9,
+        "analyst_upside_pct": 12.0,
+        "has_recent_dilution_filing": None,
+    }
+    assert facts_snapshot.is_incomplete_snapshot(missing_sec, []) is True
+
+
+@pytest.mark.unit
+def test_cache_overwrite_guard_preserves_recent_complete_snapshot_unless_stale_or_forced(
+    monkeypatch, tmp_path, capsys, caplog
+):
+    now = datetime(2026, 12, 30, 15, 0, tzinfo=UTC)
+
+    def _complete_sheet(*args, **kwargs):
+        return _full_mock_sheet(sec_filings="2026-12-01 10-Q (Quarterly Report)")
+
+    def _incomplete_sheet(*args, **kwargs):
+        return {
+            "facts": [_fact("F1", "Latest close", 180.0, "price")],
+            "gaps": [
+                "valuation: info (VendorUnavailableError)",
+                "recent SEC filings (EDGAR: VendorUnavailableError; Yahoo: empty)",
+            ],
+        }
+
+    # 1) Write an initial complete snapshot dated 2 days ago.
+    monkeypatch.setattr(facts_snapshot, "build_fact_sheet", _complete_sheet)
+    two_days_ago = now - timedelta(days=2)
+    out_path, initial = facts_snapshot.snapshot_symbol(
+        "AAPL",
+        "2026-12-28",
+        out_dir=tmp_path,
+        no_options=True,
+        fetched_at=two_days_ago,
+    )
+    assert initial["incomplete"] is False
+    assert json.loads(out_path.read_text(encoding="utf-8"))["trade_date"] == "2026-12-28"
+
+    # 2) Attempt to write an incomplete snapshot without --force -> preserves existing file & warns.
+    monkeypatch.setattr(facts_snapshot, "build_fact_sheet", _incomplete_sheet)
+    with caplog.at_level("WARNING"):
+        _, new_payload = facts_snapshot.snapshot_symbol(
+            "AAPL",
+            "2026-12-30",
+            out_dir=tmp_path,
+            no_options=True,
+            fetched_at=now,
+            force=False,
+        )
+    captured = capsys.readouterr()
+    assert new_payload["incomplete"] is True
+    assert "preserving existing complete snapshot" in captured.err
+    assert any("preserving existing complete snapshot" in rec.message for rec in caplog.records)
+    on_disk = json.loads(out_path.read_text(encoding="utf-8"))
+    assert on_disk["incomplete"] is False
+    assert on_disk["trade_date"] == "2026-12-28"
+    assert on_disk["summary"]["market_cap"] == pytest.approx(250e9)
+
+    # 3) Existing complete snapshot older than 7 days -> allowed to overwrite.
+    eight_days_later = two_days_ago + timedelta(days=8)
+    facts_snapshot.snapshot_symbol(
+        "AAPL",
+        "2027-01-05",
+        out_dir=tmp_path,
+        no_options=True,
+        fetched_at=eight_days_later,
+        force=False,
+    )
+    on_disk_stale = json.loads(out_path.read_text(encoding="utf-8"))
+    assert on_disk_stale["incomplete"] is True
+    assert on_disk_stale["trade_date"] == "2027-01-05"
+
+    # 4) Rewrite fresh complete snapshot, then verify --force overrides guard via CLI.
+    monkeypatch.setattr(facts_snapshot, "build_fact_sheet", _complete_sheet)
+    facts_snapshot.snapshot_symbol(
+        "AAPL",
+        "2026-12-29",
+        out_dir=tmp_path,
+        no_options=True,
+        fetched_at=now - timedelta(days=1),
+    )
+    monkeypatch.setattr(facts_snapshot, "build_fact_sheet", _incomplete_sheet)
+    monkeypatch.setattr(facts_snapshot, "_utc_now", lambda ts=None: now if ts is None else ts)
+
+    # Without --force via CLI -> preserved and recorded in manifest["preserved"].
+    rc = facts_snapshot.main(["--out", str(tmp_path), "--date", "2026-12-30", "--delay", "0", "AAPL"])
+    assert rc == 0
+    assert json.loads(out_path.read_text(encoding="utf-8"))["trade_date"] == "2026-12-29"
+    manifest = json.loads((tmp_path / "_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["preserved"] == ["AAPL"]
+    assert manifest["incomplete"] == ["AAPL"]
+
+    # With --force via CLI -> overwrites on disk!
+    rc_force = facts_snapshot.main([
+        "--out", str(tmp_path), "--date", "2026-12-30", "--delay", "0", "--force", "AAPL",
+    ])
+    assert rc_force == 0
+    on_disk_forced = json.loads(out_path.read_text(encoding="utf-8"))
+    assert on_disk_forced["incomplete"] is True
+    assert on_disk_forced["trade_date"] == "2026-12-30"
+    manifest_forced = json.loads((tmp_path / "_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_forced["preserved"] == []
+
+
+@pytest.mark.unit
+def test_cli_delay_flag_jitters_between_tickers_and_skips_single_or_zero(monkeypatch, tmp_path):
+    sleeps: list[float] = []
+    monkeypatch.setattr(facts_snapshot.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(
+        facts_snapshot,
+        "build_fact_sheet",
+        lambda *a, **k: _full_mock_sheet(sec_filings="2026-12-01 10-Q"),
+    )
+
+    # 1) Multi-ticker with default delay (0.6s, ±20% jitter -> [0.48, 0.72])
+    rc = facts_snapshot.main(["--out", str(tmp_path / "m1"), "--date", "2026-12-30", "AAPL", "MSFT", "NVDA"])
+    assert rc == 0
+    assert len(sleeps) == 2
+    assert all(0.6 * 0.8 <= s <= 0.6 * 1.2 for s in sleeps), sleeps
+
+    # 2) Single ticker -> never sleeps even with positive --delay
+    sleeps.clear()
+    rc = facts_snapshot.main(["--out", str(tmp_path / "s1"), "--date", "2026-12-30", "--delay", "1.5", "AAPL"])
+    assert rc == 0
+    assert sleeps == []
+
+    # 3) --delay 0 disables sleeping for multi-ticker batches
+    sleeps.clear()
+    rc = facts_snapshot.main(["--out", str(tmp_path / "z1"), "--date", "2026-12-30", "--delay", "0", "AAPL", "MSFT"])
+    assert rc == 0
+    assert sleeps == []
+
+    # 4) Negative --delay rejected with exit code 2
+    rc = facts_snapshot.main(["--out", str(tmp_path / "bad"), "--date", "2026-12-30", "--delay", "-0.5", "AAPL"])
+    assert rc == 2
+
+
+@pytest.mark.unit
+def test_end_to_end_edgar_primary_and_degraded_valuation_incomplete_flags(monkeypatch, tmp_path):
+    """End-to-end offline verification: EDGAR submissions -> build_fact_sheet -> snapshot_symbol."""
+    from tradingagents.dataflows.errors import VendorUnavailableError
+
+    dates = pd.bdate_range(end="2026-12-30", periods=260)
+    close = pd.Series([100.0 + i * 0.1 for i in range(260)], dtype=float)
+    bars = pd.DataFrame({
+        "Date": dates,
+        "Open": close,
+        "High": close + 2.0,
+        "Low": close - 2.0,
+        "Close": close,
+        "Volume": 1_000_000,
+    })
+
+    class _BaseTicker:
+        quarterly_income_stmt = pd.DataFrame()
+        quarterly_balance_sheet = pd.DataFrame()
+        quarterly_cashflow = pd.DataFrame()
+        income_stmt = pd.DataFrame()
+        insider_transactions = pd.DataFrame()
+        calendar = {}
+        info = {"currency": "USD", "financialCurrency": "USD", "marketCap": 40e9, "forwardPE": 19.0}
+
+    monkeypatch.setattr(yahoo_facts, "load_ohlcv", lambda *a, **k: bars)
+    monkeypatch.setattr(yahoo_facts, "get_current_date", lambda: "2026-12-30")
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda sym: _BaseTicker())
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", lambda sym: "0000320193")
+
+    # 1) EDGAR succeeds with 424B5 dilution filing -> has_recent_dilution_filing=True, incomplete=False
+    monkeypatch.setattr(
+        yahoo_facts.sec_edgar,
+        "get_submissions",
+        lambda cik: {
+            "filings": {
+                "recent": {
+                    "filingDate": ["2026-12-10", "2026-11-01"],
+                    "form": ["424B5", "10-Q"],
+                    "primaryDocDescription": ["PROSPECTUS SUPPLEMENT", "10-Q"],
+                    "items": [[], []],
+                },
+                "files": [],
+            }
+        },
+    )
+    _, doc_dil = facts_snapshot.snapshot_symbol(
+        "DIL", "2026-12-30", out_dir=tmp_path, no_options=True, cache_dir=str(tmp_path / "cache")
+    )
+    assert doc_dil["summary"]["has_recent_dilution_filing"] is True
+    assert doc_dil["incomplete"] is False
+    assert any("424B5" in e for e in doc_dil["summary"]["recent_sec_filings"])
+
+    # 2) EDGAR succeeds with 0 material filings in 90d -> has_recent_dilution_filing=False, incomplete=False
+    monkeypatch.setattr(
+        yahoo_facts.sec_edgar,
+        "get_submissions",
+        lambda cik: {
+            "filings": {
+                "recent": {
+                    "filingDate": ["2026-12-15"],
+                    "form": ["4"],
+                    "primaryDocDescription": ["FORM 4"],
+                    "items": [[]],
+                },
+                "files": [],
+            }
+        },
+    )
+    _, doc_clean = facts_snapshot.snapshot_symbol(
+        "CLEAN", "2026-12-30", out_dir=tmp_path, no_options=True, cache_dir=str(tmp_path / "cache")
+    )
+    assert doc_clean["summary"]["has_recent_dilution_filing"] is False
+    assert doc_clean["summary"]["recent_sec_filings"] == []
+    assert doc_clean["incomplete"] is False
+
+    # 3) Valuation info fails even while EDGAR succeeds -> incomplete=True + valuation gap recorded
+    class _BrokenInfoTicker(_BaseTicker):
+        @property
+        def info(self):
+            raise RuntimeError("yahoo 429")
+
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda sym: _BrokenInfoTicker())
+    _, doc_bad_val = facts_snapshot.snapshot_symbol(
+        "BADVAL", "2026-12-30", out_dir=tmp_path, no_options=True, cache_dir=str(tmp_path / "cache")
+    )
+    assert doc_bad_val["summary"]["has_recent_dilution_filing"] is False
+    assert doc_bad_val["summary"]["market_cap"] is None
+    assert any(g.startswith("valuation: info") for g in doc_bad_val["gaps"])
+    assert doc_bad_val["incomplete"] is True
+
+    # 4) Both EDGAR and Yahoo sec_filings fail -> has_recent_dilution_filing=None, incomplete=True
+    def _edgar_outage(_sym):
+        raise VendorUnavailableError("EDGAR outage")
+
+    monkeypatch.setattr(yahoo_facts.yf, "Ticker", lambda sym: _BaseTicker())
+    monkeypatch.setattr(yahoo_facts.sec_edgar, "cik_for", _edgar_outage)
+    _, doc_no_sec = facts_snapshot.snapshot_symbol(
+        "NOSEC", "2026-12-30", out_dir=tmp_path, no_options=True, cache_dir=str(tmp_path / "cache")
+    )
+    assert doc_no_sec["summary"]["has_recent_dilution_filing"] is None
+    assert any(g.startswith("recent SEC filings") for g in doc_no_sec["gaps"])
+    assert doc_no_sec["incomplete"] is True

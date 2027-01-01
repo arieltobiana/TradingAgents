@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -36,10 +37,19 @@ logger = logging.getLogger(__name__)
 
 _TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+_SUBMISSIONS_FILE_URL = "https://data.sec.gov/submissions/{name}"
 
 # A filing history only changes when something new is filed, so one fetch per
-# company per day serves every date a run asks about.
+# company per day serves every date a run asks about. Submissions (which include
+# intraday 8-Ks, S-3s, and 424B5s) use a shorter cache window.
 _CACHE_TTL_SECONDS = 24 * 60 * 60
+_SUBMISSIONS_CACHE_TTL_SECONDS = 4 * 60 * 60
+
+# SEC Fair Access policy caps automated traffic at 10 requests/second.
+_RATE_LIMIT_LOCK = threading.Lock()
+_MIN_REQUEST_INTERVAL_SECONDS = 0.12
+_last_request_at: float | None = None
 
 # Line items, each with the tags filers use for it, best first. First match wins
 # and values are never summed across tags: a company reporting revenue under two
@@ -117,10 +127,21 @@ def _user_agent() -> str:
     return configured or f"TradingAgents/{__version__} (contact@example.com)"
 
 
+def _throttle() -> None:
+    """Space live SEC EDGAR HTTP calls so bursts stay under SEC's 10 req/s ceiling."""
+    global _last_request_at
+    with _RATE_LIMIT_LOCK:
+        now = time.monotonic()
+        if _last_request_at is not None:
+            wait = _MIN_REQUEST_INTERVAL_SECONDS - (now - _last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+        _last_request_at = time.monotonic()
 
 
 def _fetch_json(url: str) -> dict:
-    """Read a public EDGAR document, respecting SEC's identification rule."""
+    """Read a public EDGAR document, respecting SEC's identification and fair-access rules."""
+    _throttle()
     try:
         response = requests.get(url, headers={"User-Agent": _user_agent()}, timeout=30)
         response.raise_for_status()
@@ -134,9 +155,9 @@ def _fetch_json(url: str) -> dict:
         raise VendorUnavailableError("SEC EDGAR returned an unreadable response") from exc
 
 
-def _cached_json(url: str, name: str) -> dict:
+def _cached_json(url: str, name: str, ttl_seconds: int = _CACHE_TTL_SECONDS) -> dict:
     path = Path(get_config()["data_cache_dir"]) / "sec_edgar" / name
-    if path.exists() and time.time() - path.stat().st_mtime < _CACHE_TTL_SECONDS:
+    if path.exists() and time.time() - path.stat().st_mtime < ttl_seconds:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except ValueError:
@@ -155,6 +176,28 @@ def cik_for(ticker: str) -> str | None:
         if entry.get("ticker", "").upper() == wanted:
             return f"{int(entry['cik_str']):010d}"
     return None
+
+
+def get_submissions(cik: str | int) -> dict:
+    """Fetch and cache the SEC EDGAR submissions index for a filer's CIK."""
+    cik10 = f"{int(str(cik).strip()):010d}"
+    return _cached_json(
+        _SUBMISSIONS_URL.format(cik=cik10),
+        f"submissions-CIK{cik10}.json",
+        ttl_seconds=_SUBMISSIONS_CACHE_TTL_SECONDS,
+    )
+
+
+def get_submissions_file(name: str) -> dict:
+    """Fetch and cache an older SEC EDGAR submissions archive file by filename."""
+    cleaned = name.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"invalid SEC EDGAR submissions archive filename: {name!r}")
+    return _cached_json(
+        _SUBMISSIONS_FILE_URL.format(name=cleaned),
+        cleaned,
+        ttl_seconds=_CACHE_TTL_SECONDS,
+    )
 
 
 def _span_index(fact: dict, spans: tuple[tuple[int, int], ...]) -> int | None:
